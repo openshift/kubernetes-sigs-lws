@@ -290,7 +290,7 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	// reconciles add no API calls.
 	if needsWorkerTemplateProbe(lws) && (leaderSts == nil || lwsUpdated) {
 		if err := r.dryRunWorkerTemplate(ctx, lws, targetRevisionKey); err != nil {
-			r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedCreate, Create, fmt.Sprintf("Failed to validate worker statefulset template for %s: %v", lws.Name, err))
+			r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedCreate, Create, "Failed to validate worker statefulset template for %s: %v", lws.Name, err)
 			if apierrors.IsInvalid(err) {
 				r.recordInvalidTemplate(ctx, lws, err)
 			}
@@ -300,9 +300,9 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 	if err := r.applyLeaderStatefulSet(ctx, lws, partition, replicas, plan.baseline, targetRevisionKey); err != nil {
 		if leaderSts == nil {
-			r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedCreate, Create, fmt.Sprintf("Failed to create leader statefulset %s: %v", lws.Name, err))
+			r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedCreate, Create, "Failed to create leader statefulset %s: %v", lws.Name, err)
 		} else {
-			r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedUpdate, Update, fmt.Sprintf("Failed to update leader statefulset %s: %v", lws.Name, err))
+			r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedUpdate, Update, "Failed to update leader statefulset %s: %v", lws.Name, err)
 		}
 		if apierrors.IsInvalid(err) {
 			r.recordInvalidTemplate(ctx, lws, err)
@@ -313,7 +313,7 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	var requeueDelete bool
 	if leaderSts == nil {
 		// An event is logged to track sts creation.
-		r.Record.Eventf(lws, revision, corev1.EventTypeNormal, GroupsProgressing, Create, fmt.Sprintf("Created leader statefulset %s", lws.Name))
+		r.Record.Eventf(lws, revision, corev1.EventTypeNormal, GroupsProgressing, Create, "Created leader statefulset %s", lws.Name)
 	} else if !lwsUpdated && partition < *leaderSts.Spec.UpdateStrategy.RollingUpdate.Partition {
 		// An event is logged to track update progress.
 		oldPartition := *leaderSts.Spec.UpdateStrategy.RollingUpdate.Partition
@@ -323,7 +323,11 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		} else {
 			updateMsg = fmt.Sprintf("Updating replicas %d to %d (inclusive)", partition, oldPartition-1)
 		}
-		r.Record.Eventf(lws, revision, corev1.EventTypeNormal, GroupsUpdating, updateMsg, updateMsg)
+		// Pass leaderSts as the related object: client-go/tools/events keys
+		// EventSeries without Note, so an immutable ControllerRevision collapses
+		// consecutive partition drops whenever lws.ResourceVersion is unchanged.
+		// leaderSts.ResourceVersion advances on every partition drop.
+		r.Record.Eventf(lws, leaderSts, corev1.EventTypeNormal, GroupsUpdating, Update, "%s", updateMsg)
 	} else if !lwsUpdated && plan.baseline != nil {
 		var err error
 		requeueDelete, err = r.deleteStaleOrdinalLeaders(ctx, lws, leaderSts, targetRevisionKey, partition, replicas, plan.floor)
@@ -334,7 +338,7 @@ func (r *LeaderWorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 	if err := r.reconcileHeadlessServices(ctx, lws); err != nil {
 		log.Error(err, "Creating headless service.")
-		r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedCreate, Create, fmt.Sprintf("Failed to create headless service for error: %v", err))
+		r.Record.Eventf(lws, nil, corev1.EventTypeWarning, FailedCreate, Create, "Failed to create headless service for error: %v", err)
 		return ctrl.Result{}, err
 	}
 
@@ -491,7 +495,7 @@ func (r *LeaderWorkerSetReconciler) refreshAfterSchedulingConditionConflict(ctx 
 
 func (r *LeaderWorkerSetReconciler) failWorkloadScheduling(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, reason string, reconcileErr error) error {
 	if r.Record != nil {
-		r.Record.Eventf(lws, nil, corev1.EventTypeWarning, reason, "Reconcile", reconcileErr.Error())
+		r.Record.Eventf(lws, nil, corev1.EventTypeWarning, reason, "Reconcile", "%s", reconcileErr.Error())
 	}
 	statusErr := r.updateWorkloadSchedulingCondition(ctx, lws, metav1.ConditionFalse, reason, reconcileErr.Error())
 	return errors.Join(reconcileErr, statusErr)
@@ -688,6 +692,9 @@ func ConfigureCacheOptions(opts *ctrlcache.Options) error {
 }
 
 func SetupIndexes(indexer client.FieldIndexer) error {
+	if err := indexer.IndexField(context.Background(), &corev1.Pod{}, workerPodGroupIndex, indexWorkerPodGroup); err != nil {
+		return err
+	}
 	return indexer.IndexField(context.Background(), &appsv1.StatefulSet{}, lwsOwnerKey, func(rawObj client.Object) []string {
 		// grab the statefulSet object, extract the owner...
 		statefulSet := rawObj.(*appsv1.StatefulSet)
@@ -760,16 +767,56 @@ func raiseBaselineToReady(baseline int32, states []replicaState, lwsReplicas int
 	return min(lwsReplicas, max(baseline, countReadyStates(states)))
 }
 
+// scaleRollingUpdateBudget resolves maxSurge (rounded up) and maxUnavailable
+// (rounded down) against replicas, without the zero-budget fallback.
+func scaleRollingUpdateBudget(config *leaderworkerset.RollingUpdateConfiguration, replicas int) (maxSurge, maxUnavailable int, err error) {
+	maxSurge, err = intstr.GetScaledValueFromIntOrPercent(&config.MaxSurge, replicas, true)
+	if err != nil {
+		return 0, 0, err
+	}
+	maxUnavailable, err = intstr.GetScaledValueFromIntOrPercent(&config.MaxUnavailable, replicas, false)
+	if err != nil {
+		return 0, 0, err
+	}
+	return maxSurge, maxUnavailable, nil
+}
+
+// resolveRollingUpdateBudget is scaleRollingUpdateBudget with the Deployment
+// fallback: when both budgets resolve to 0 for a nonzero replica count, e.g.
+// maxUnavailable=20% with maxSurge=0 below 5 replicas, maxUnavailable is raised
+// to 1 so the rollout can still make progress.
+func resolveRollingUpdateBudget(config *leaderworkerset.RollingUpdateConfiguration, replicas int) (maxSurge, maxUnavailable int, err error) {
+	maxSurge, maxUnavailable, err = scaleRollingUpdateBudget(config, replicas)
+	if err != nil {
+		return 0, 0, err
+	}
+	if replicas > 0 && maxSurge == 0 && maxUnavailable == 0 {
+		maxUnavailable = 1
+	}
+	return maxSurge, maxUnavailable, nil
+}
+
 // rolloutFloor returns the number of Ready groups that controller-authorized
 // disruption keeps during a rollout: max(0, min(baseline, lwsReplicas) -
 // maxUnavailable). A percentage maxUnavailable resolves against the baseline
 // here, not against desired spec.replicas, so a scale-up during the rollout
-// does not widen the disruption of the existing groups.
+// does not widen the disruption of the existing groups. The zero-budget
+// fallback applies only when both budgets are 0 at lwsReplicas (e.g. after a
+// scale-down below the rounding threshold), so a scale-up does not disrupt the
+// baseline while additions are still Pending.
 func rolloutFloor(lws *leaderworkerset.LeaderWorkerSet, baseline, lwsReplicas int32) (int32, error) {
 	effectiveBaseline := min(baseline, lwsReplicas)
-	maxUnavailable, err := intstr.GetScaledValueFromIntOrPercent(&lws.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxUnavailable, int(effectiveBaseline), false)
+	config := lws.Spec.RolloutStrategy.RollingUpdateConfiguration
+	maxUnavailable, err := intstr.GetScaledValueFromIntOrPercent(&config.MaxUnavailable, int(effectiveBaseline), false)
 	if err != nil {
 		return 0, err
+	}
+	desiredSurge, desiredUnavailable, err := scaleRollingUpdateBudget(config, int(lwsReplicas))
+	if err != nil {
+		return 0, err
+	}
+	if lwsReplicas > 0 && desiredSurge == 0 && desiredUnavailable == 0 {
+		maxUnavailable = max(maxUnavailable, 1)
 	}
 	return utils.NonZeroValue(effectiveBaseline - int32(min(maxUnavailable, int(effectiveBaseline)))), nil
 }
@@ -850,11 +897,7 @@ func (r *LeaderWorkerSetReconciler) planRollingUpdate(ctx context.Context, lws *
 	}
 
 	stsReplicas := *sts.Spec.Replicas
-	maxSurge, err := intstr.GetScaledValueFromIntOrPercent(&lws.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxSurge, int(lwsReplicas), true)
-	if err != nil {
-		return rollingUpdatePlan{}, err
-	}
-	maxUnavailable, err := intstr.GetScaledValueFromIntOrPercent(&lws.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxUnavailable, int(lwsReplicas), false)
+	maxSurge, maxUnavailable, err := resolveRollingUpdateBudget(lws.Spec.RolloutStrategy.RollingUpdateConfiguration, int(lwsReplicas))
 	if err != nil {
 		return rollingUpdatePlan{}, err
 	}
@@ -865,9 +908,9 @@ func (r *LeaderWorkerSetReconciler) planRollingUpdate(ctx context.Context, lws *
 
 	recordSurgeDeletionEvent := func(finalReplicas int32) {
 		if finalReplicas == stsReplicas-1 {
-			r.Record.Eventf(lws, nil, corev1.EventTypeNormal, GroupsProgressing, Delete, fmt.Sprintf("deleting surge replica %s-%d", lws.Name, finalReplicas))
+			r.Record.Eventf(lws, nil, corev1.EventTypeNormal, GroupsProgressing, Delete, "deleting surge replica %s-%d", lws.Name, finalReplicas)
 		} else if finalReplicas < stsReplicas {
-			r.Record.Eventf(lws, nil, corev1.EventTypeNormal, GroupsProgressing, Delete, fmt.Sprintf("deleting surge replicas from %s-%d to %s-%d", lws.Name, finalReplicas, lws.Name, stsReplicas-1))
+			r.Record.Eventf(lws, nil, corev1.EventTypeNormal, GroupsProgressing, Delete, "deleting surge replicas from %s-%d to %s-%d", lws.Name, finalReplicas, lws.Name, stsReplicas-1)
 		}
 	}
 
@@ -1358,6 +1401,18 @@ func (r *LeaderWorkerSetReconciler) updateConditions(ctx context.Context, lws *l
 				if client.IgnoreNotFound(err) != nil {
 					log.Error(err, "Fetching worker statefulSet")
 					return false, false, err
+				}
+				// The worker StatefulSet is created from the leader's revision,
+				// so until it exists the leader alone decides rollout progress.
+				// Skipping the group outright would drop an old-revision group
+				// from the rollout, e.g. a LeaderReady leader that never became
+				// Ready, and end UpdateInProgress while it still runs the old
+				// revision.
+				if index < int(*lws.Spec.Replicas) && index >= int(lwsPartition) {
+					partitionedCurrentNonBurstCount++
+					if podOnTargetRevision {
+						partitionedUpdatedNonBurstCount++
+					}
 				}
 				continue
 			}
@@ -2311,22 +2366,28 @@ func (r *LeaderWorkerSetReconciler) getLeaderStatefulSet(ctx context.Context, lw
 }
 
 // getOrCreateRevision returns the revision with the given key, creating it when
-// none exists. revisionKey is empty when the leader workload does not exist yet.
+// none exists. revisionKey is empty when the leader workload does not exist yet;
+// in that case, an existing revision with equal data that records placement
+// under the computed key is reused so retries before leader workload creation
+// do not accumulate duplicate revisions.
 func (r *LeaderWorkerSetReconciler) getOrCreateRevision(ctx context.Context, revisionKey string, lws *leaderworkerset.LeaderWorkerSet) (*appsv1.ControllerRevision, error) {
-	if existingRevision, err := revisionutils.GetRevision(ctx, r.Client, lws, revisionKey); existingRevision != nil || err != nil {
-		return existingRevision, err
+	if revisionKey != "" {
+		if existingRevision, err := revisionutils.GetRevision(ctx, r.Client, lws, revisionKey); existingRevision != nil || err != nil {
+			return existingRevision, err
+		}
 	}
 	revision, err := revisionutils.NewRevision(ctx, r.Client, lws, revisionKey)
 	if err != nil {
 		return nil, err
 	}
+	if revisionKey == "" {
+		message := fmt.Sprintf("Creating revision with key %s for a newly created LeaderWorkerSet", revisionutils.GetRevisionKey(revision))
+		return r.reuseOrCreateRevision(ctx, lws, revision, message)
+	}
 	newRevision, err := revisionutils.CreateRevision(ctx, r.Client, revision)
 	if err == nil {
-		message := fmt.Sprintf("Creating revision with key %s for a newly created LeaderWorkerSet", revision.Labels[leaderworkerset.RevisionKey])
-		if revisionKey != "" {
-			message = fmt.Sprintf("Creating missing revision with key %s for existing LeaderWorkerSet", revision.Labels[leaderworkerset.RevisionKey])
-		}
-		r.Record.Eventf(lws, newRevision, corev1.EventTypeNormal, CreatingRevision, Create, message)
+		r.Record.Eventf(lws, newRevision, corev1.EventTypeNormal, CreatingRevision, Create,
+			"Creating missing revision with key %s for existing LeaderWorkerSet", revisionutils.GetRevisionKey(revision))
 	}
 	return newRevision, err
 }
@@ -2338,28 +2399,33 @@ func (r *LeaderWorkerSetReconciler) getOrCreateRevision(ctx context.Context, rev
 // A revision with the same data that does not record placement is replaced by a new one, as recordPlacementInRevision does.
 // Any other revision under the key keeps the previous behavior, a new revision.
 func (r *LeaderWorkerSetReconciler) createUpdatedRevision(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, updatedRevision *appsv1.ControllerRevision) (*appsv1.ControllerRevision, error) {
-	revisionKey := revisionutils.GetRevisionKey(updatedRevision)
+	message := fmt.Sprintf("Creating revision with key %s for updated LWS", revisionutils.GetRevisionKey(updatedRevision))
+	return r.reuseOrCreateRevision(ctx, lws, updatedRevision, message)
+}
+
+func (r *LeaderWorkerSetReconciler) reuseOrCreateRevision(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, candidate *appsv1.ControllerRevision, eventMessage string) (*appsv1.ControllerRevision, error) {
+	revisionKey := revisionutils.GetRevisionKey(candidate)
 	existingRevision, err := revisionutils.GetRevision(ctx, r.Client, lws, revisionKey)
 	if err != nil {
 		return nil, err
 	}
 	var unmarkedRevision *appsv1.ControllerRevision
-	if existingRevision != nil && revisionutils.EqualRevision(existingRevision, updatedRevision) {
+	if existingRevision != nil && revisionutils.EqualRevision(existingRevision, candidate) {
 		recorded, err := revisionutils.RecordsPlacement(existingRevision)
 		if err != nil {
 			return nil, err
 		}
 		if recorded {
-			ctrl.LoggerFrom(ctx).V(2).Info("Reusing the existing revision for the updated LWS", "revisionKey", revisionKey, "revision", klog.KObj(existingRevision))
+			ctrl.LoggerFrom(ctx).V(2).Info("Reusing the existing revision for the LWS", "revisionKey", revisionKey, "revision", klog.KObj(existingRevision))
 			return existingRevision, nil
 		}
 		unmarkedRevision = existingRevision
 	}
-	revision, err := revisionutils.CreateRevision(ctx, r.Client, updatedRevision)
+	revision, err := revisionutils.CreateRevision(ctx, r.Client, candidate)
 	if err != nil {
 		return nil, err
 	}
-	r.Record.Eventf(lws, revision, corev1.EventTypeNormal, CreatingRevision, Create, fmt.Sprintf("Creating revision with key %s for updated LWS", revisionKey))
+	r.Record.Eventf(lws, revision, corev1.EventTypeNormal, CreatingRevision, Create, "%s", eventMessage)
 	if unmarkedRevision != nil {
 		// GetRevision returns the highest revision for a key, which is the new one.
 		// Removing the old one only avoids keeping two revisions for one key.
@@ -2505,11 +2571,7 @@ func constructLeaderStatefulSetApplyConfigurationWithBaseline(lws *leaderworkers
 	}
 
 	lwsReplicas := int(*lws.Spec.Replicas)
-	lwsMaxUnavailable, err := intstr.GetScaledValueFromIntOrPercent(&lws.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxUnavailable, lwsReplicas, false)
-	if err != nil {
-		return nil, err
-	}
-	lwsMaxSurge, err := intstr.GetScaledValueFromIntOrPercent(&lws.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxSurge, lwsReplicas, true)
+	lwsMaxSurge, lwsMaxUnavailable, err := resolveRollingUpdateBudget(lws.Spec.RolloutStrategy.RollingUpdateConfiguration, lwsReplicas)
 	if err != nil {
 		return nil, err
 	}
@@ -2521,9 +2583,8 @@ func constructLeaderStatefulSetApplyConfigurationWithBaseline(lws *leaderworkers
 		extraSlots = max(extraSlots, replicas-*rolloutBaseline)
 	}
 	stsMaxUnavailableInt := int32(lwsMaxUnavailable) + extraSlots
-	// lwsMaxUnavailable=0 and lwsMaxSurge=0 together should be blocked by webhook,
-	// but just in case, we'll make sure that stsMaxUnavailable is at least 1.
-	// This also handles the case when lws.Spec.Replicas is 0.
+	// resolveRollingUpdateBudget keeps the budget nonzero; this clamp still covers
+	// lws.Spec.Replicas=0, where the cap above can drop a nonzero maxSurge to 0.
 	if stsMaxUnavailableInt < 1 {
 		stsMaxUnavailableInt = 1
 	}
@@ -2669,7 +2730,7 @@ func conditionChanged(previous []metav1.Condition, condition metav1.Condition) b
 // with suffix appended to the condition's message.
 func (r *LeaderWorkerSetReconciler) recordConditionEvents(lws *leaderworkerset.LeaderWorkerSet, previous, conditions []metav1.Condition, degraded bool, suffix string) {
 	for _, e := range conditionEvents(previous, conditions, degraded) {
-		r.Record.Eventf(lws, nil, e.eventType, e.condition.Reason, Update, e.condition.Message+suffix)
+		r.Record.Eventf(lws, nil, e.eventType, e.condition.Reason, Update, "%s%s", e.condition.Message, suffix)
 	}
 }
 
