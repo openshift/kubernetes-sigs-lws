@@ -68,7 +68,6 @@ LD_FLAGS += -X '$(version_pkg).BuildDate=$(BUILD_DATE)'
 
 PROJECT_DIR := $(shell dirname $(abspath $(lastword $(MAKEFILE_LIST))))
 ARTIFACTS ?= $(PROJECT_DIR)/bin
-IMAGE_BUILD_METADATA ?= $(ARTIFACTS)/image-build-metadata.json
 
 INTEGRATION_TARGET ?= ./test/integration/...
 
@@ -79,7 +78,6 @@ USE_EXISTING_CLUSTER ?= false
 # without tags. Override to pin a specific version.
 LWS_UPGRADE_FROM_VERSION ?= $(shell git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | sort -V | tail -1 | grep . || echo v0.9.0)
 UPGRADE_KIND_CLUSTER_NAME ?= lws-upgrade
-PERFORMANCE_KIND_CLUSTER_NAME ?= lws-performance
 
 # For local testing, we should allow user to use different kind cluster name
 # Default will delete default kind cluster
@@ -99,7 +97,7 @@ endif
 # Update these variables when preparing a new release or a release branch.
 # Then run `make prepare-release-branch`
 RELEASE_VERSION=v1.0.0
-RELEASE_BRANCH=main
+RELEASE_BRANCH=release-1.0
 # Version used form Helm which is not using the leading "v"
 CHART_VERSION := $(shell echo $(RELEASE_VERSION) | cut -c2-)
 
@@ -143,13 +141,10 @@ HELM_RBAC_GENERATED_FILES := \
 	$(HELM_RBAC_DIR)/role_binding.yaml \
 	$(HELM_RBAC_DIR)/service_account.yaml
 
-# Use module mode to be compatible with checkouts that vendor their
-# dependencies: vendor mode fails with "inconsistent vendoring" for
-# modules not listed in vendor/modules.txt.
 .PHONY: update-helm
 update-helm: manifests ## Generate Helm RBAC templates from config/rbac.
 	rm -f $(HELM_RBAC_GENERATED_FILES)
-	$(GO_CMD) run -mod=mod -modfile=$(PROJECT_DIR)/hack/tools/yaml-processor/go.mod \
+	$(GO_CMD) run -modfile=$(PROJECT_DIR)/hack/tools/yaml-processor/go.mod \
 		sigs.k8s.io/kueue/hack/tools/yaml-processor \
 		-zap-log-level=$(YAML_PROCESSOR_LOG_LEVEL) $(PROJECT_DIR)/hack/processing-plan.yaml
 	@for file in $(HELM_RBAC_GENERATED_FILES); do \
@@ -191,15 +186,7 @@ vet: ## Run go vet against code.
 .PHONY: test
 test: manifests fmt vet envtest gotestsum ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" \
-	$(GOTESTSUM) --junitfile $(ARTIFACTS)/junit.xml -- $(GO_TEST_FLAGS) ./api/... ./pkg/... ./cmd/... ./test/examples/... ./test/disaggregatedset_harness/... ./test/performance/... -coverprofile  $(ARTIFACTS)/cover.out
-
-.PHONY: disaggset-test-harness-small
-disaggset-test-harness-small: ## Run the small DisaggregatedSet harness in an isolated kind cluster.
-	./test/disaggregatedset_harness/run.sh all --auto
-
-.PHONY: disaggset-test-harness-large
-disaggset-test-harness-large: ## Run the large DisaggregatedSet harness in an isolated kind cluster.
-	./test/disaggregatedset_harness/run.sh large-all --auto
+	$(GOTESTSUM) --junitfile $(ARTIFACTS)/junit.xml -- $(GO_TEST_FLAGS) ./api/... ./pkg/... ./cmd/... ./test/examples/... -coverprofile  $(ARTIFACTS)/cover.out
 
 KIND = $(shell pwd)/bin/kind
 .PHONY: kind
@@ -219,15 +206,6 @@ test-integration: manifests fmt vet envtest ginkgo ## Run integration tests.
 .PHONY: test-e2e
 test-e2e: kustomize manifests fmt vet envtest ginkgo kind-image-build
 	E2E_KIND_VERSION=$(E2E_KIND_VERSION) KIND_CLUSTER_NAME=$(KIND_CLUSTER_NAME) KIND=$(KIND) KUBECTL=$(KUBECTL) KUSTOMIZE=$(KUSTOMIZE) GINKGO=$(GINKGO) USE_EXISTING_CLUSTER=$(USE_EXISTING_CLUSTER) IMAGE_TAG=$(IMG) ARTIFACTS=$(ARTIFACTS) ./hack/e2e-test.sh
-
-.PHONY: test-e2e-fake-gpu
-test-e2e-fake-gpu: KIND_CLUSTER_NAME = lws-fake-gpu
-test-e2e-fake-gpu: helm ## Run E2E tests with fake GPUs on CPU-only Kind nodes.
-	$(MAKE) test-e2e USE_FAKE_GPU_OPERATOR=true KIND_CLUSTER_NAME=$(KIND_CLUSTER_NAME)
-
-.PHONY: test-performance
-test-performance: kustomize manifests kind-image-build ## Run the scalability test on a kind cluster with simulated KWOK nodes.
-	PERFORMANCE_TEST=true E2E_KIND_VERSION=$(E2E_KIND_VERSION) KIND_CLUSTER_NAME=$(PERFORMANCE_KIND_CLUSTER_NAME) KIND=$(KIND) KUBECTL=$(KUBECTL) KUSTOMIZE=$(KUSTOMIZE) GO_CMD=$(GO_CMD) USE_EXISTING_CLUSTER=$(USE_EXISTING_CLUSTER) IMAGE_TAG=$(IMG) ARTIFACTS=$(ARTIFACTS)/performance ./hack/e2e-test.sh
 
 .PHONY: test-e2e-upgrade
 test-e2e-upgrade: test-e2e-upgrade-manifests
@@ -299,7 +277,6 @@ run: manifests fmt vet ## Run a controller from your host.
 
 .PHONY: image-build
 image-build:
-	$(if $(PUSH),mkdir -p "$(dir $(IMAGE_BUILD_METADATA))")
 	$(IMAGE_BUILD_CMD) -t $(IMG) \
 		--platform=$(PLATFORMS) \
 		--build-arg BASE_IMAGE=$(BASE_IMAGE) \
@@ -309,7 +286,6 @@ image-build:
 		--build-arg GIT_COMMIT=$(GIT_COMMIT) \
 		--output=type=$(OUTPUT_TYPE) \
 		$(PUSH) \
-		$(if $(PUSH),--metadata-file "$(IMAGE_BUILD_METADATA)") \
 		$(IMAGE_BUILD_EXTRA_OPTS) ./
 
 .PHONY: image-push
@@ -348,8 +324,8 @@ undeploy: ## Undeploy controller from the K8s cluster specified in ~/.kube/confi
 	$(KUSTOMIZE) build config/default | $(KUBECTL) delete --ignore-not-found=$(ignore-not-found) -f -
 
 .PHONY: helm-chart-push
-helm-chart-push: yq helm crds oras
-	EXTRA_TAG="$(EXTRA_TAG)" GIT_TAG="$(GIT_TAG)" IMAGE_BUILD_METADATA="$(IMAGE_BUILD_METADATA)" IMAGE_REGISTRY="$(IMAGE_REGISTRY)" HELM_CHART_REPO="$(HELM_CHART_REPO)" IMAGE_REPO="$(IMAGE_REPO)" HELM="$(HELM)" YQ="$(YQ)" ORAS="$(ORAS)" ./hack/push-chart.sh
+helm-chart-push: yq helm crds
+	EXTRA_TAG="$(EXTRA_TAG)" GIT_TAG="$(GIT_TAG)" IMAGE_REGISTRY="$(IMAGE_REGISTRY)" HELM_CHART_REPO="$(HELM_CHART_REPO)" IMAGE_REPO="$(IMAGE_REPO)" HELM="$(HELM)" YQ="$(YQ)" ./hack/push-chart.sh
 
 ##@ Build Dependencies
 
@@ -420,21 +396,9 @@ code-generator:
 	cp -f $(CODEGEN_ROOT)/generate-internal-groups.sh $(PROJECT_DIR)/bin/
 	cp -f $(CODEGEN_ROOT)/kube_codegen.sh $(PROJECT_DIR)/bin/
 
-.PHONY: site-snapshots
-site-snapshots: ## Generate versioned docs from release branches; see site/README.md.
-	python3 hack/releasing/snapshot-docs.py $(DOCS_SNAPSHOT_ARGS)
-
 .PHONY: site-server
-site-server: hugo site-snapshots
-	(cd site; PATH="$(PROJECT_DIR)/site/node_modules/.bin:$$PATH" $(HUGO) server --source _generated --destination ../public --cleanDestinationDir)
-
-.PHONY: site-build
-site-build: hugo site-snapshots
-	(cd site; PATH="$(PROJECT_DIR)/site/node_modules/.bin:$$PATH" $(HUGO) --source _generated --destination ../public --cleanDestinationDir --gc --minify)
-
-.PHONY: site-test
-site-test: ## Test docs snapshots without network access or Hugo.
-	python3 hack/releasing/test_snapshot_docs.py
+site-server: hugo
+	(cd site; $(HUGO) server)
 
 ##@ Release
 .PHONY: artifacts
@@ -444,19 +408,20 @@ artifacts: kustomize helm yq
 	mkdir -p artifacts
 	$(KUSTOMIZE) build config/default -o artifacts/manifests.yaml
 	@$(call clean-manifests)
-	# Package the Helm chart from a temporary copy to avoid mutating charts/lws/values.yaml
-	tmpdir=$$(mktemp -d); \
-	trap 'rm -rf "$$tmpdir"' EXIT; \
-	cp -R charts/lws "$$tmpdir/lws"; \
-	$(YQ) e '.image.manager.repository = "$(IMAGE_REPO)" | .image.manager.tag = "$(GIT_TAG)" | .image.manager.pullPolicy = "IfNotPresent"' -i "$$tmpdir/lws/values.yaml"; \
-	$(HELM) package --version $(GIT_TAG) --app-version $(GIT_TAG) "$$tmpdir/lws" -d artifacts/; \
+	# Update the image tag and policy
+	$(YQ)  e  '.image.manager.repository = "$(IMAGE_REPO)" | .image.manager.tag = "$(GIT_TAG)" | .image.manager.pullPolicy = "IfNotPresent"' -i charts/lws/values.yaml
+	# create the package. TODO: consider signing it
+	$(HELM) package --version $(GIT_TAG) --app-version $(GIT_TAG) charts/lws -d artifacts/
 	mv artifacts/lws-$(GIT_TAG).tgz artifacts/lws-chart-$(GIT_TAG).tgz
+	# Revert the image changes
+	$(YQ)  e  '.image.manager.repository = "$(IMAGE_REGISTRY)/$(IMAGE_NAME)" | .image.manager.tag = "$(RELEASE_BRANCH)" | .image.manager.pullPolicy = "Always"' -i charts/lws/values.yaml	
 
 .PHONY: prepare-release-branch
 prepare-release-branch: yq kustomize ## Prepare the release branch with the release version.
 	$(SED) -r 's/v[0-9]+\.[0-9]+\.[0-9]+/$(RELEASE_VERSION)/g' -i README.md -i site/hugo.toml
-	$(SED) -r 's/(githubbranch = ")[^"]*/\1$(RELEASE_BRANCH)/' -i site/hugo.toml
 	$(SED) -r 's/--version="v?[0-9]+\.[0-9]+\.[0-9]+/--version="$(CHART_VERSION)/g' -i charts/lws/README.md
+	$(SED) -r 's/\bVERSION=(\s*)v?[0-9]+\.[0-9]+\.[0-9]+\b/VERSION=\1$(RELEASE_VERSION)/g' -i site/content/en/docs/installation/_index.md
+	$(SED) -r 's/\bCHART_VERSION=(\s*)v?[0-9]+\.[0-9]+\.[0-9]+\b/CHART_VERSION=\1$(CHART_VERSION)/g' -i site/content/en/docs/installation/_index.md
 	$(YQ) e '.appVersion = "$(RELEASE_VERSION)"' -i charts/lws/Chart.yaml
 	@$(call clean-manifests)
 
@@ -482,16 +447,14 @@ helm: ## Download helm locally if necessary.
 	GOBIN=$(PROJECT_DIR)/bin GO111MODULE=on $(GO_CMD) install helm.sh/helm/v3/cmd/helm@$(HELM_VERSION)
 
 HELM_PLUGINS_DIR = $(PROJECT_DIR)/bin/helm-plugins
-HELM_CACHE_DIR = $(PROJECT_DIR)/bin/helm-cache
-HELM_ENV = HELM_PLUGINS=$(HELM_PLUGINS_DIR) HELM_CACHE_HOME=$(HELM_CACHE_DIR)
 .PHONY: helm-unittest
 helm-unittest: update-helm helm ## Run Helm chart unit tests (helm-unittest plugin).
-	@if [ "$$($(HELM_ENV) $(HELM) plugin list 2>/dev/null | awk '$$1=="unittest"{print "v"$$2}')" != "$(HELM_UNITTEST_VERSION)" ]; then \
-		$(HELM_ENV) $(HELM) plugin uninstall unittest >/dev/null 2>&1 || true; \
-		$(HELM_ENV) $(HELM) plugin install https://github.com/helm-unittest/helm-unittest.git --version $(HELM_UNITTEST_VERSION) || \
-			{ $(HELM_ENV) $(HELM) plugin uninstall unittest >/dev/null 2>&1; exit 1; }; \
+	@if [ "$$(HELM_PLUGINS=$(HELM_PLUGINS_DIR) $(HELM) plugin list 2>/dev/null | awk '$$1=="unittest"{print "v"$$2}')" != "$(HELM_UNITTEST_VERSION)" ]; then \
+		HELM_PLUGINS=$(HELM_PLUGINS_DIR) $(HELM) plugin uninstall unittest >/dev/null 2>&1 || true; \
+		HELM_PLUGINS=$(HELM_PLUGINS_DIR) $(HELM) plugin install https://github.com/helm-unittest/helm-unittest.git --version $(HELM_UNITTEST_VERSION) || \
+			{ HELM_PLUGINS=$(HELM_PLUGINS_DIR) $(HELM) plugin uninstall unittest >/dev/null 2>&1; exit 1; }; \
 	fi
-	$(HELM_ENV) $(HELM) unittest charts/lws --strict
+	HELM_PLUGINS=$(HELM_PLUGINS_DIR) $(HELM) unittest charts/lws --strict
 
 .PHONY: helm-verify
 helm-verify: update-helm helm helm-unittest ## Verify the Helm chart and generated RBAC templates.

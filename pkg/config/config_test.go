@@ -36,6 +36,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	configapi "sigs.k8s.io/lws/api/config/v1"
@@ -196,9 +197,12 @@ webhook:
 	// defaultControlOptions no longer includes WebhookServer because Load() does not
 	// set it anymore. WebhookServer is now set by AddWebhookSettingsTo() after TLS parsing.
 	defaultControlOptions := ctrl.Options{
-		HealthProbeBindAddress:     configapi.DefaultHealthProbeBindAddress,
-		ReadinessEndpointName:      configapi.DefaultReadinessEndpoint,
-		LivenessEndpointName:       configapi.DefaultLivenessEndpoint,
+		HealthProbeBindAddress: configapi.DefaultHealthProbeBindAddress,
+		ReadinessEndpointName:  configapi.DefaultReadinessEndpoint,
+		LivenessEndpointName:   configapi.DefaultLivenessEndpoint,
+		Metrics: metricsserver.Options{
+			BindAddress: configapi.DefaultMetricsBindAddress,
+		},
 		LeaderElection:             true,
 		LeaderElectionID:           configapi.DefaultLeaderElectionID,
 		LeaderElectionResourceLock: resourcelock.LeasesResourceLock,
@@ -250,9 +254,12 @@ webhook:
 				ClientConnection:       defaultClientConnection,
 			},
 			wantOptions: ctrl.Options{
-				HealthProbeBindAddress:     configapi.DefaultHealthProbeBindAddress,
-				ReadinessEndpointName:      configapi.DefaultReadinessEndpoint,
-				LivenessEndpointName:       configapi.DefaultLivenessEndpoint,
+				HealthProbeBindAddress: configapi.DefaultHealthProbeBindAddress,
+				ReadinessEndpointName:  configapi.DefaultReadinessEndpoint,
+				LivenessEndpointName:   configapi.DefaultLivenessEndpoint,
+				Metrics: metricsserver.Options{
+					BindAddress: configapi.DefaultMetricsBindAddress,
+				},
 				LeaderElection:             true,
 				LeaderElectionID:           configapi.DefaultLeaderElectionID,
 				LeaderElectionResourceLock: resourcelock.LeasesResourceLock,
@@ -284,9 +291,12 @@ webhook:
 				ClientConnection:       defaultClientConnection,
 			},
 			wantOptions: ctrl.Options{
-				HealthProbeBindAddress:     ":38081",
-				ReadinessEndpointName:      "test",
-				LivenessEndpointName:       configapi.DefaultLivenessEndpoint,
+				HealthProbeBindAddress: ":38081",
+				ReadinessEndpointName:  "test",
+				LivenessEndpointName:   configapi.DefaultLivenessEndpoint,
+				Metrics: metricsserver.Options{
+					BindAddress: ":38080",
+				},
 				LeaderElection:             true,
 				LeaderElectionID:           "test-id",
 				LeaderElectionResourceLock: resourcelock.LeasesResourceLock,
@@ -341,9 +351,12 @@ webhook:
 				ClientConnection:       defaultClientConnection,
 			},
 			wantOptions: ctrl.Options{
-				HealthProbeBindAddress:     configapi.DefaultHealthProbeBindAddress,
-				ReadinessEndpointName:      configapi.DefaultReadinessEndpoint,
-				LivenessEndpointName:       configapi.DefaultLivenessEndpoint,
+				HealthProbeBindAddress: configapi.DefaultHealthProbeBindAddress,
+				ReadinessEndpointName:  configapi.DefaultReadinessEndpoint,
+				LivenessEndpointName:   configapi.DefaultLivenessEndpoint,
+				Metrics: metricsserver.Options{
+					BindAddress: configapi.DefaultMetricsBindAddress,
+				},
 				LeaderElectionID:           configapi.DefaultLeaderElectionID,
 				LeaderElectionResourceLock: resourcelock.LeasesResourceLock,
 				LeaseDuration:              ptr.To(defaultLeaderElectionLeaseDuration),

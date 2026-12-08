@@ -252,47 +252,14 @@ with DisaggregatedSet reconciliation.</p>
 <tbody>
     
   
-<tr><td><code>scaleUpDuringRollout</code><br/>
-<a href="#disaggregatedset-x-k8s-io-v1-RolloutScalingPolicy"><code>RolloutScalingPolicy</code></a>
-</td>
-<td>
-   <p>ScaleUpDuringRollout controls target growth while old revisions remain.
-Deferred preserves readiness-paced growth, without waiting for the entire
-rollout to finish. Immediate also tops up target replicas to desired minus
-replicas requested from all old revisions of the same role. Loading groups
-count, so readiness loss alone does not trigger extra growth.
-Old-revision retirement checks are unchanged.
-Renamed-role replacement limits still apply.</p>
-</td>
-</tr>
 <tr><td><code>scaleDownDuringRollout</code><br/>
-<a href="#disaggregatedset-x-k8s-io-v1-RolloutScalingPolicy"><code>RolloutScalingPolicy</code></a>
+<a href="#disaggregatedset-x-k8s-io-v1-RolloutScaleDownPolicy"><code>RolloutScaleDownPolicy</code></a>
 </td>
 <td>
    <p>ScaleDownDuringRollout controls demand-driven target replica reductions.
 Deferred waits until old revisions finish draining. Immediate considers
 reductions during the rollout, preferring safe old-revision drains.
-Both policies allow scale-up and old-revision drains within rollout bounds.
-Deferred uses max(initial old replicas, effective desired) + maxSurge as
-the surge ceiling. External roles retain at least the target's current Spec
-as effective desired while old replicas of that role remain.
-Immediate uses desired + maxSurge as the surge ceiling and may shrink
-target replicas when old revisions must remain. Under both policies,
-reductions of roles still present preserve max(0, effective desired -
-maxUnavailable) Ready replicas, or avoid worsening an existing shortfall.
-Renamed-role surplus recovery uses the same availability and scheduled-startup
-protection as other target reductions. These safeguards may delay
-reductions: Immediate does not mean instant deletion.</p>
-</td>
-</tr>
-<tr><td><code>subRoleScaleDelaySeconds</code><br/>
-<code>int32</code>
-</td>
-<td>
-   <p>SubRoleScaleDelaySeconds batches scale updates within a fixed window for LWS
-pools with multiple sub-roles and at least one External scaler. Defaults to 2
-seconds (range 0 to 60); zero disables it. Scaling from zero and rollouts bypass
-the delay. Controller restarts reset the window.</p>
+Both policies allow scale-up and old-revision drains within rollout bounds.</p>
 </td>
 </tr>
 </tbody>
@@ -339,9 +306,8 @@ Changing Slices scales copies up or down and does not trigger a rollout.</p>
 <a href="#disaggregatedset-x-k8s-io-v1-DisaggregatedSetScalingPolicy"><code>DisaggregatedSetScalingPolicy</code></a>
 </td>
 <td>
-   <p>ScalingPolicy controls scale-up and scale-down during rolling updates.
-Omit it to use Deferred for both directions: readiness-paced growth and
-target reductions after old revisions drain.</p>
+   <p>ScalingPolicy controls scale-down during rolling updates. Omit it to
+preserve the default Deferred behavior.</p>
 </td>
 </tr>
 <tr><td><code>placementPolicy</code><br/>
@@ -595,18 +561,6 @@ targets is unknown, for example before the scaler exists, so it is never
 mistaken for a requested zero. The Available condition is judged against it.</p>
 </td>
 </tr>
-<tr><td><code>minAvailableReplicas</code><br/>
-<code>int32</code>
-</td>
-<td>
-   <p>MinAvailableReplicas is the availability floor of this role, totalled
-across slices: in each slice, desiredReplicas minus its resolved
-maxUnavailable, and never below zero. A partitioned role reports the sum
-of its sub-role floors. It is unset while any of those targets is unknown.
-The MinimumReplicasAvailable condition is judged against it. During a
-Deferred rollout the controller may protect more Ready replicas than this.</p>
-</td>
-</tr>
 <tr><td><code>replicas</code><br/>
 <code>int32</code>
 </td>
@@ -620,16 +574,6 @@ Deferred rollout the controller may protect more Ready replicas than this.</p>
 <td>
    <p>ReadyReplicas is the number of ready replicas for this role.
 Sub-role readiness requires a coherent assignment across the whole group.</p>
-</td>
-</tr>
-<tr><td><code>availableReplicas</code><br/>
-<code>int32</code>
-</td>
-<td>
-   <p>AvailableReplicas counts the Ready replicas that can serve requests: those
-in a revision of a slice in which every role that revision requires has
-at least one Ready replica. A Ready Prefill cannot serve without a Ready
-Decode of the same revision and slice. It never exceeds ReadyReplicas.</p>
 </td>
 </tr>
 <tr><td><code>updatedReplicas</code><br/>
@@ -651,7 +595,7 @@ while draining. Do not add child counts to their parent aggregate.</p>
 </tbody>
 </table>
 
-## `RolloutScalingPolicy`     {#disaggregatedset-x-k8s-io-v1-RolloutScalingPolicy}
+## `RolloutScaleDownPolicy`     {#disaggregatedset-x-k8s-io-v1-RolloutScaleDownPolicy}
     
 (Alias of `string`)
 
@@ -660,8 +604,13 @@ while draining. Do not add child counts to their parent aggregate.</p>
 - [DisaggregatedSetScalingPolicy](#disaggregatedset-x-k8s-io-v1-DisaggregatedSetScalingPolicy)
 
 
-<p>RolloutScalingPolicy controls when a replica target change is applied during
-a rolling update. The scale-up and scale-down fields select it independently.</p>
+<p>RolloutScaleDownPolicy controls when demand-driven target replica reductions are
+considered during an active rolling update. Both policies allow scale-up and
+old-revision retirement within the rollout's availability and surge bounds.
+For roles still present, reductions preserve effective desired - maxUnavailable
+Ready replicas, or avoid worsening a shortfall if fewer are currently Ready.
+Deferred External roles use at least the target's current Spec as effective
+desired while old replicas of that role remain.</p>
 
 
 
@@ -699,16 +648,6 @@ its DisaggregatedSetRoleScaler when its scaling mode is External. It is unset
 while that target is unknown.</p>
 </td>
 </tr>
-<tr><td><code>minAvailableReplicas</code><br/>
-<code>int32</code>
-</td>
-<td>
-   <p>MinAvailableReplicas is the availability floor of this sub-role, totalled
-across slices: in each slice, desiredReplicas minus its resolved
-maxUnavailable, and never below zero. It is unset while desiredReplicas is
-unknown. The MinimumReplicasAvailable condition is judged against it.</p>
-</td>
-</tr>
 <tr><td><code>replicas</code><br/>
 <code>int32</code>
 </td>
@@ -721,15 +660,6 @@ unknown. The MinimumReplicasAvailable condition is judged against it.</p>
 </td>
 <td>
    <p>ReadyReplicas counts Ready groups with a coherent whole-group assignment.</p>
-</td>
-</tr>
-<tr><td><code>availableReplicas</code><br/>
-<code>int32</code>
-</td>
-<td>
-   <p>AvailableReplicas counts the Ready groups that can serve requests: those
-in a revision of a slice in which every role that revision requires has
-at least one Ready group. It never exceeds ReadyReplicas.</p>
 </td>
 </tr>
 <tr><td><code>updatedReplicas</code><br/>

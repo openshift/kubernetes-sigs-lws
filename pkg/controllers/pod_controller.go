@@ -18,20 +18,17 @@ package controllers
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -43,7 +40,6 @@ import (
 	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/lru"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -56,9 +52,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
-	"sigs.k8s.io/lws/pkg/computedomain"
-	"sigs.k8s.io/lws/pkg/features"
-	"sigs.k8s.io/lws/pkg/metrics"
 	"sigs.k8s.io/lws/pkg/schedulerprovider"
 	acceleratorutils "sigs.k8s.io/lws/pkg/utils/accelerators"
 	controllerutils "sigs.k8s.io/lws/pkg/utils/controller"
@@ -73,34 +66,6 @@ type PodReconciler struct {
 	Scheme            *runtime.Scheme
 	Record            events.EventRecorder
 	SchedulerProvider schedulerprovider.SchedulerProvider
-	counted           countedLeaders
-}
-
-// countedLeaders remembers the leader pods each metric has counted. A
-// reconcile working from a lagging cache can act on a leader again, for
-// example delete a leader that is already terminating: the event repeats, the
-// count must not. Entries only need to outlive the cache lag. Each one follows
-// a write to the leader pod, so the client rate limit caps how fast they are
-// added: 4096 entries last at least 7s at the default QPS and burst of 500.
-type countedLeaders struct {
-	mu   sync.Mutex
-	seen *lru.Cache
-}
-
-// first reports whether metric has not counted the leader pod uid yet, and
-// records it.
-func (c *countedLeaders) first(metric string, uid types.UID) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.seen == nil {
-		c.seen = lru.New(4096)
-	}
-	key := metric + "/" + string(uid)
-	if _, found := c.seen.Get(key); found {
-		return false
-	}
-	c.seen.Add(key, nil)
-	return true
 }
 
 // podReconcileRequest keeps the identity and snapshot of a deleted Pod in the
@@ -349,17 +314,6 @@ func (r *PodReconciler) reconcilePod(ctx context.Context, req podReconcileReques
 		return ctrl.Result{}, nil
 	}
 
-	if features.Enabled(features.AutoComputeDomain) && computedomain.LWSNeedsReplicaDomain(groupLws) {
-		if err := computedomain.EnsureReplicaComputeDomain(ctx, r.Client, groupLws, &pod); err != nil {
-			reason := FailedCreate
-			if errors.Is(err, computedomain.ErrUnexpectedComputeDomainOwner) {
-				reason = UnexpectedComputeDomainOwner
-			}
-			r.Record.Eventf(&pod, &leaderWorkerSet, corev1.EventTypeWarning, reason, Create, "%s", err.Error())
-			return ctrl.Result{}, err
-		}
-	}
-
 	// While the leader is gated, only the group's scheduling prerequisites exist:
 	// the per-replica service and the leaf PodGroup are in place before the gate
 	// is lifted, but the worker statefulset waits for the group to be admitted.
@@ -374,13 +328,8 @@ func (r *PodReconciler) reconcilePod(ctx context.Context, req podReconcileReques
 		}
 	}
 
-	// Once size = 1, no need to create worker statefulSets. Honor the leader's
-	// stamped size when its ControllerRevision has not been observed yet.
-	groupSize := int(*groupLws.Spec.LeaderWorkerTemplate.Size)
-	if revision == nil {
-		groupSize = podGroupSize(&pod, *groupLws.Spec.LeaderWorkerTemplate.Size)
-	}
-	if groupSize == 1 {
+	// Once size = 1, no need to create worker statefulSets.
+	if *groupLws.Spec.LeaderWorkerTemplate.Size == 1 {
 		return backoffResult, nil
 	}
 
@@ -427,10 +376,7 @@ func (r *PodReconciler) reconcilePod(ctx context.Context, req podReconcileReques
 	statefulSet.Spec.Template.WithAnnotations(templateAnnotations)
 
 	// if exclusive placement is enabled but leader pod is not scheduled, don't create the worker sts
-	// The key comes from the leader pod, not the LeaderWorkerSet: a group on an
-	// old revision keeps the placement it started with while a rollout moves the
-	// value between the annotation and the placementPolicy field.
-	if topologyKey := pod.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey]; topologyKey != "" {
+	if topologyKey, found := leaderWorkerSet.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey]; found {
 		// check if the leader pod is scheduled.
 		if pod.Spec.NodeName == "" {
 			log.V(2).Info(fmt.Sprintf("Pod %q is not scheduled yet", pod.Name))
@@ -444,7 +390,7 @@ func (r *PodReconciler) reconcilePod(ctx context.Context, req podReconcileReques
 
 	if err := setControllerReferenceWithStatefulSet(&pod, statefulSet, r.Scheme); err != nil {
 		log.Error(err, "Setting controller reference.")
-		return ctrl.Result{}, err
+		return ctrl.Result{}, nil
 	}
 
 	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(statefulSet)
@@ -546,9 +492,6 @@ func (r *PodReconciler) recreateGroupSplitByUpgrade(ctx context.Context, lws *le
 	r.Record.Eventf(lws, leader, corev1.EventTypeNormal, "RecreateGroup", Delete,
 		"Worker statefulset %s was created by a previous LWS version and its workers do not join the PodGroups of leader pod %s, deleted the leader pod to recreate group %s",
 		workerSts.Name, leader.Name, leader.Labels[leaderworkerset.GroupIndexLabelKey])
-	if r.counted.first("recreation", leader.UID) {
-		metrics.GroupRecreated(lws.Namespace, lws.Name, metrics.GroupRecreateReasonUpgradeSplit)
-	}
 	return true, nil
 }
 
@@ -576,10 +519,7 @@ func (r *PodReconciler) syncGroupReadyCondition(ctx context.Context, pod *corev1
 	} else {
 		newPod.Status.Conditions = append(newPod.Status.Conditions, condition)
 	}
-	// A strategic merge patch merges conditions by type. A JSON merge patch
-	// would replace the whole list with this copy's, and remove conditions the
-	// kubelet wrote since the copy was read, such as Ready.
-	return r.Status().Patch(ctx, newPod, client.StrategicMergeFrom(pod))
+	return r.Status().Patch(ctx, newPod, client.MergeFrom(pod))
 }
 
 func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod, leaderWorkerSet leaderworkerset.LeaderWorkerSet) (bool, ctrl.Result, error) {
@@ -665,17 +605,6 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 		deleted, err := r.terminateExhaustedGroup(ctx, &leaderWorkerSet, &leader)
 		return deleted, ctrl.Result{}, err
 	}
-	maxGroupRestarts := leaderWorkerSet.Spec.LeaderWorkerTemplate.MaxGroupRestarts
-	restartBackoff := leaderWorkerSet.Spec.LeaderWorkerTemplate.RestartBackoff
-	alreadyCharged := false
-	if maxGroupRestarts != nil || restartBackoff != nil {
-		charged, err := parseGroupRestartChargedLeaders(leaderWorkerSet.Annotations[leaderworkerset.GroupRestartChargedLeadersAnnotationKey])
-		if err != nil {
-			return false, ctrl.Result{}, fmt.Errorf("reading charged leader for %s: %w", leader.Name, err)
-		}
-		uid, found := charged[groupRestartCountKey(&leader)]
-		alreadyCharged = found && uid == chargedLeaderToken(leader.UID)
-	}
 
 	// RecreateGroupAfterStart only defers a new recreation, so it runs after the
 	// checks above: a terminating or exhausted group must not be held by it. A
@@ -683,9 +612,12 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 	// decided, so it is not checked again.
 	_, hasRecreateGroupAfterStartAnnotation := leaderWorkerSet.Annotations[leaderworkerset.RecreateGroupAfterStartAnnotationKey]
 	recreateAfterStart := policy == leaderworkerset.RecreateGroupAfterStart || hasRecreateGroupAfterStartAnnotation
-	if recreateAfterStart && !isRecreatePending && !alreadyCharged {
+	if recreateAfterStart && !isRecreatePending {
 		// Old groups keep their original size during a rollout that changes it.
-		groupSize := podGroupSize(&pod, int32(podGroupSize(&leader, *leaderWorkerSet.Spec.LeaderWorkerTemplate.Size)))
+		groupSize := int(*leaderWorkerSet.Spec.LeaderWorkerTemplate.Size)
+		if size, err := strconv.Atoi(pod.Annotations[leaderworkerset.SizeAnnotationKey]); err == nil {
+			groupSize = size
+		}
 		startState, unschedulablePod, err := r.groupStartState(ctx, leader, pod, groupSize)
 		if err != nil {
 			return false, ctrl.Result{}, err
@@ -706,11 +638,11 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 	}
 	// If a restart budget or backoff is configured, enforce it: any recreate-triggering
 	// failure contributes to the same counter.
+	maxGroupRestarts := leaderWorkerSet.Spec.LeaderWorkerTemplate.MaxGroupRestarts
+	restartBackoff := leaderWorkerSet.Spec.LeaderWorkerTemplate.RestartBackoff
+
 	var count int32
-	// A previous reconcile may have persisted the charge but failed to delete
-	// the leader. Retry that deletion without charging, exhausting, or backing
-	// off this same failure again, even if the Pod cache still shows it alive.
-	if (maxGroupRestarts != nil || restartBackoff != nil) && !alreadyCharged {
+	if maxGroupRestarts != nil || restartBackoff != nil {
 		var err error
 		count, err = r.getPersistedGroupRestartCount(&leaderWorkerSet, &leader)
 		if err != nil {
@@ -741,9 +673,6 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 						r.Record.Eventf(&leaderWorkerSet, &leader, corev1.EventTypeNormal, GroupRestartBackoff, Update,
 							fmt.Sprintf("Backing off recreation of group %s for %v (restart count %d)",
 								leader.Labels[leaderworkerset.GroupIndexLabelKey], requeueAfter, count))
-						if r.counted.first("backoff", leader.UID) {
-							metrics.GroupRestartBackedOff(leaderWorkerSet.Namespace, leaderWorkerSet.Name)
-						}
 					}
 					return false, ctrl.Result{RequeueAfter: requeueAfter}, nil
 				}
@@ -756,19 +685,10 @@ func (r *PodReconciler) handleRestartPolicy(ctx context.Context, pod corev1.Pod,
 	deletionOpt := metav1.DeletePropagationForeground
 	if err := r.Delete(ctx, &leader, &client.DeleteOptions{
 		PropagationPolicy: &deletionOpt,
-		Preconditions:     &metav1.Preconditions{UID: &leader.UID},
 	}); err != nil {
-		// The cache can still show a leader that is gone or replaced. Never
-		// delete a same-name replacement on behalf of the previous group.
-		if !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
-			return false, ctrl.Result{}, err
-		}
-		return true, ctrl.Result{}, nil
+		return false, ctrl.Result{}, err
 	}
 	r.Record.Eventf(&leaderWorkerSet, &leader, corev1.EventTypeNormal, "RecreateGroup", Delete, fmt.Sprintf("Worker pod %s failed, deleted leader pod %s to recreate group %s", pod.Name, leader.Name, leader.Labels[leaderworkerset.GroupIndexLabelKey]))
-	if r.counted.first("recreation", leader.UID) {
-		metrics.GroupRecreated(leaderWorkerSet.Namespace, leaderWorkerSet.Name, metrics.GroupRecreateReasonPodRestart)
-	}
 	return true, ctrl.Result{}, nil
 }
 
@@ -820,29 +740,6 @@ func groupRestartCountKey(leader *corev1.Pod) string {
 	return fmt.Sprintf("%s/%s", revisionutils.GetRevisionKey(leader), leader.Labels[leaderworkerset.GroupIndexLabelKey])
 }
 
-// chargedLeaderToken retains 64 bits of a UID hash (16 hex characters).
-// Tokens are compared only within the same revision/group; this keeps 4,000
-// groups' count and token annotations around 221 KiB, with a collision
-// probability of approximately 2^-64 per comparison between incarnations.
-func chargedLeaderToken(uid types.UID) string {
-	sum := sha256.Sum256([]byte(uid))
-	return fmt.Sprintf("%x", sum[:8])
-}
-
-func parseGroupRestartChargedLeaders(raw string) (map[string]string, error) {
-	if raw == "" {
-		return map[string]string{}, nil
-	}
-	charged := map[string]string{}
-	if err := json.Unmarshal([]byte(raw), &charged); err != nil {
-		return nil, err
-	}
-	if charged == nil {
-		return nil, fmt.Errorf("invalid charged leaders: expected a JSON object")
-	}
-	return charged, nil
-}
-
 func (r *PodReconciler) getPersistedGroupRestartCount(lws *leaderworkerset.LeaderWorkerSet, leader *corev1.Pod) (int32, error) {
 	if lws.Annotations == nil {
 		return 0, nil
@@ -861,15 +758,13 @@ func (r *PodReconciler) persistGroupRestartCount(ctx context.Context, lws *leade
 	// and returns capSeconds for higher counts.
 	key := client.ObjectKeyFromObject(lws)
 	countKey := groupRestartCountKey(leader)
-	token := chargedLeaderToken(leader.UID)
-	return mutateGroupRestartCounts(ctx, r.Client, key, func(_ *leaderworkerset.LeaderWorkerSet, counts map[string]int32, charged map[string]string) (bool, error) {
+	return mutateGroupRestartCounts(ctx, r.Client, key, func(_ *leaderworkerset.LeaderWorkerSet, counts map[string]int32) (bool, error) {
 		// A retry may observe a newer count written by another reconcile. Never
 		// overwrite it with a value computed from a stale LWS object.
-		if uid, found := charged[countKey]; (found && uid == token) || counts[countKey] >= next {
+		if counts[countKey] >= next {
 			return false, nil
 		}
 		counts[countKey] = next
-		charged[countKey] = token
 		return true, nil
 	})
 }
@@ -909,9 +804,6 @@ func (r *PodReconciler) terminateExhaustedGroup(ctx context.Context, lws *leader
 	}
 	r.Record.Eventf(lws, leader, corev1.EventTypeWarning, "ReplicaRestartBudgetExceeded", Delete,
 		fmt.Sprintf("Restart budget exhausted; terminated group %s and stopped automatic recovery", leader.Labels[leaderworkerset.GroupIndexLabelKey]))
-	if r.counted.first("exhausted", leader.UID) {
-		metrics.GroupRestartBudgetExhausted(lws.Namespace, lws.Name)
-	}
 	return true, nil
 }
 
@@ -995,7 +887,7 @@ func (r *PodReconciler) removePodGroupRestartBudgetFinalizer(ctx context.Context
 
 func (r *PodReconciler) clearGroupRestartCount(ctx context.Context, lws *leaderworkerset.LeaderWorkerSet, leader *corev1.Pod) error {
 	countKey := groupRestartCountKey(leader)
-	return mutateGroupRestartCounts(ctx, r.Client, client.ObjectKeyFromObject(lws), func(_ *leaderworkerset.LeaderWorkerSet, counts map[string]int32, _ map[string]string) (bool, error) {
+	return mutateGroupRestartCounts(ctx, r.Client, client.ObjectKeyFromObject(lws), func(_ *leaderworkerset.LeaderWorkerSet, counts map[string]int32) (bool, error) {
 		if _, found := counts[countKey]; !found {
 			return false, nil
 		}
@@ -1114,11 +1006,10 @@ func (r *PodReconciler) hashGroupLifecycleTeardownRequested(ctx context.Context,
 }
 
 // mutateGroupRestartCounts performs a conflict-safe read-modify-write of the
-// LWS restart-count and charged-leader annotations. The callback must return
-// changed=true when mutating either map. Charged tokens are pruned with their
-// counters, including on recovery, scale-down, and revision cleanup. Fetching
-// the LWS on every retry prevents concurrent group updates from losing keys.
-func mutateGroupRestartCounts(ctx context.Context, c client.Client, key client.ObjectKey, mutate func(*leaderworkerset.LeaderWorkerSet, map[string]int32, map[string]string) (changed bool, err error)) error {
+// LWS restart-count annotation. The callback must only mutate counts when it
+// returns changed=true. Fetching the LWS on every retry prevents concurrent
+// group updates from losing each other's keys.
+func mutateGroupRestartCounts(ctx context.Context, c client.Client, key client.ObjectKey, mutate func(*leaderworkerset.LeaderWorkerSet, map[string]int32) (changed bool, err error)) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		latest := &leaderworkerset.LeaderWorkerSet{}
 		if err := c.Get(ctx, key, latest); err != nil {
@@ -1133,22 +1024,9 @@ func mutateGroupRestartCounts(ctx context.Context, c client.Client, key client.O
 		if err != nil {
 			return err
 		}
-		charged, err := parseGroupRestartChargedLeaders(latest.Annotations[leaderworkerset.GroupRestartChargedLeadersAnnotationKey])
-		if err != nil {
+		changed, err := mutate(latest, counts)
+		if err != nil || !changed {
 			return err
-		}
-		changed, err := mutate(latest, counts, charged)
-		if err != nil {
-			return err
-		}
-		for countKey := range charged {
-			if _, found := counts[countKey]; !found {
-				delete(charged, countKey)
-				changed = true
-			}
-		}
-		if !changed {
-			return nil
 		}
 
 		if latest.Annotations == nil {
@@ -1162,18 +1040,6 @@ func mutateGroupRestartCounts(ctx context.Context, c client.Client, key client.O
 				return err
 			}
 			latest.Annotations[leaderworkerset.GroupRestartCountsAnnotationKey] = string(raw)
-		}
-		if len(charged) == 0 {
-			delete(latest.Annotations, leaderworkerset.GroupRestartChargedLeadersAnnotationKey)
-		} else {
-			raw, err := json.Marshal(charged)
-			if err != nil {
-				return err
-			}
-			latest.Annotations[leaderworkerset.GroupRestartChargedLeadersAnnotationKey] = string(raw)
-		}
-		if err := apivalidation.ValidateAnnotationsSize(latest.Annotations); err != nil {
-			return err
 		}
 		return c.Update(ctx, latest)
 	})
@@ -1379,7 +1245,7 @@ func (r *PodReconciler) claimGroupRestartCountForHashLeader(ctx context.Context,
 	if revisionKey == "" || leader.Labels[leaderworkerset.GroupIndexLabelKey] == "" {
 		return nil
 	}
-	return mutateGroupRestartCounts(ctx, r.Client, client.ObjectKeyFromObject(lws), func(_ *leaderworkerset.LeaderWorkerSet, counts map[string]int32, _ map[string]string) (bool, error) {
+	return mutateGroupRestartCounts(ctx, r.Client, client.ObjectKeyFromObject(lws), func(_ *leaderworkerset.LeaderWorkerSet, counts map[string]int32) (bool, error) {
 		if _, exists := counts[targetKey]; exists {
 			return false, nil
 		}
@@ -1749,16 +1615,16 @@ func constructWorkerStatefulSetApplyConfiguration(leaderPod corev1.Pod, lws lead
 	// pod template with live size/subGroupPolicy/networkConfig breaks the group.
 	podAnnotations[leaderworkerset.SizeAnnotationKey] = strconv.Itoa(int(*currentLws.Spec.LeaderWorkerTemplate.Size))
 	podAnnotations[leaderworkerset.LeaderPodNameAnnotationKey] = leaderPod.Name
-	// Exclusive placement keys are copied from the leader pod so workers of an
-	// old-revision group keep the placement their leader was created with.
-	if topologyKey := leaderPod.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey]; topologyKey != "" {
-		podAnnotations[leaderworkerset.ExclusiveKeyAnnotationKey] = topologyKey
+	if lws.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey] != "" {
+		podAnnotations[leaderworkerset.ExclusiveKeyAnnotationKey] = lws.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey]
 	}
 	if currentLws.Spec.LeaderWorkerTemplate.SubGroupPolicy != nil {
-		podAnnotations[leaderworkerset.SubGroupPolicyTypeAnnotationKey] = string(ptr.Deref(currentLws.Spec.LeaderWorkerTemplate.SubGroupPolicy.Type, leaderworkerset.SubGroupPolicyTypeLeaderWorker))
+		if currentLws.Spec.LeaderWorkerTemplate.SubGroupPolicy.Type != nil {
+			podAnnotations[leaderworkerset.SubGroupPolicyTypeAnnotationKey] = string(*currentLws.Spec.LeaderWorkerTemplate.SubGroupPolicy.Type)
+		}
 		podAnnotations[leaderworkerset.SubGroupSizeAnnotationKey] = strconv.Itoa(int(*currentLws.Spec.LeaderWorkerTemplate.SubGroupPolicy.SubGroupSize))
-		if topologyKey := leaderPod.Annotations[leaderworkerset.SubGroupExclusiveKeyAnnotationKey]; topologyKey != "" {
-			podAnnotations[leaderworkerset.SubGroupExclusiveKeyAnnotationKey] = topologyKey
+		if lws.Annotations[leaderworkerset.SubGroupExclusiveKeyAnnotationKey] != "" {
+			podAnnotations[leaderworkerset.SubGroupExclusiveKeyAnnotationKey] = lws.Annotations[leaderworkerset.SubGroupExclusiveKeyAnnotationKey]
 		}
 	}
 	acceleratorutils.AddTPUAnnotations(leaderPod, podAnnotations)
@@ -1766,14 +1632,6 @@ func constructWorkerStatefulSetApplyConfiguration(leaderPod corev1.Pod, lws lead
 		podAnnotations[schedulerprovider.WorkloadSchedulingAnnotationKey] = schedulerprovider.WorkloadSchedulingValue(currentLws)
 		// Workers join the PodGroups of their leader's group incarnation.
 		podAnnotations[schedulerprovider.WorkloadNameAnnotationKey] = schedulerprovider.GroupWorkloadName(&lws, &leaderPod)
-	}
-	// Stamped whether or not the AutoComputeDomain gate is on, so toggling the
-	// gate does not change the worker StatefulSet template and restart workers.
-	// The annotation has no effect while the gate is off.
-	if computedomain.LWSNeedsReplicaDomain(currentLws) {
-		if cdName := computedomain.LeaderComputeDomainName(&leaderPod); cdName != "" {
-			podAnnotations[leaderworkerset.ComputeDomainNameAnnotationKey] = cdName
-		}
 	}
 	podTemplateApplyConfiguration.WithAnnotations(podAnnotations)
 	// The service name always matches the leader's subdomain in every mode and

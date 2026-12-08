@@ -1,4 +1,0 @@
-{{- $branch := .Page.Param "docs_branch" | default (.Page.Param "githubbranch") -}}
-{{- if eq $branch "main" -}}
-{{ .Inner }}
-{{- end -}}

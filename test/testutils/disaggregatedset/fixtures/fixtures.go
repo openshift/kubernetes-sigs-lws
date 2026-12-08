@@ -51,7 +51,6 @@ type Config struct {
 	Name                   string
 	Namespace              string
 	Roles                  []Role
-	RolloutScaleUpPolicy   string
 	RolloutScaleDownPolicy string
 	// PlacementType, when non-empty, adds a spec.placementPolicy block
 	// (None | ExclusiveSlice | ExclusiveTopology). PlacementTopology is the
@@ -84,14 +83,8 @@ spec:
 		}
 	}
 
-	if c.RolloutScaleUpPolicy != "" || c.RolloutScaleDownPolicy != "" {
-		sb.WriteString("  scalingPolicy:\n")
-		if c.RolloutScaleUpPolicy != "" {
-			sb.WriteString(fmt.Sprintf("    scaleUpDuringRollout: %s\n", c.RolloutScaleUpPolicy))
-		}
-		if c.RolloutScaleDownPolicy != "" {
-			sb.WriteString(fmt.Sprintf("    scaleDownDuringRollout: %s\n", c.RolloutScaleDownPolicy))
-		}
+	if c.RolloutScaleDownPolicy != "" {
+		sb.WriteString(fmt.Sprintf("  scalingPolicy:\n    scaleDownDuringRollout: %s\n", c.RolloutScaleDownPolicy))
 	}
 	sb.WriteString("  roles:\n")
 	for _, p := range c.Roles {
@@ -144,7 +137,7 @@ spec:
 			// Default image depends on whether the caller wants slow-pod
 			// scripting (needs a shell) or just an empty runnable pod.
 			if slow {
-				image = "registry.k8s.io/e2e-test-images/busybox:1.38.0-1"
+				image = "busybox:1.36"
 			} else {
 				image = "registry.k8s.io/pause:3.9"
 			}

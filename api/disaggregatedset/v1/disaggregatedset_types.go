@@ -77,11 +77,6 @@ const (
 	// InitialSubRoleReplicasAnnotationKey records the revision's intended
 	// sub-role counts as a JSON object, frozen while the revision is old.
 	InitialSubRoleReplicasAnnotationKey string = "disaggregatedset.x-k8s.io/initial-subrole-replicas"
-
-	// AutoComputeDomainAnnotationKey opts a DisaggregatedSet into per-(slice, revision)
-	// NVIDIA DRA ComputeDomain management when set to "enabled", and allows
-	// individual roles to opt out when set to "disabled" on role metadata.
-	AutoComputeDomainAnnotationKey string = "disaggregatedset.x-k8s.io/auto-compute-domain"
 )
 
 // NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
@@ -111,78 +106,45 @@ type RoleScaling struct {
 	Mode RoleScalingMode `json:"mode,omitempty"`
 }
 
-// RolloutScalingPolicy controls when a replica target change is applied during
-// a rolling update. The scale-up and scale-down fields select it independently.
+// RolloutScaleDownPolicy controls when demand-driven target replica reductions are
+// considered during an active rolling update. Both policies allow scale-up and
+// old-revision retirement within the rollout's availability and surge bounds.
+// For roles still present, reductions preserve effective desired - maxUnavailable
+// Ready replicas, or avoid worsening a shortfall if fewer are currently Ready.
+// Deferred External roles use at least the target's current Spec as effective
+// desired while old replicas of that role remain.
 // +kubebuilder:validation:Enum=Deferred;Immediate
-type RolloutScalingPolicy string
+type RolloutScaleDownPolicy string
 
 const (
-	// RolloutScalingDeferred keeps scaling paced by the rolling update.
-	RolloutScalingDeferred RolloutScalingPolicy = "Deferred"
+	// RolloutScaleDownDeferred preserves the existing rollout behavior. Scale-up
+	// proceeds within rollout bounds; demand-driven target reductions wait until
+	// old revisions finish draining. Old replicas may still drain during the
+	// rollout. Renamed-role surplus recovery uses the same target availability
+	// and scheduled-startup protection as other target reductions.
+	// The surge ceiling is max(initial old replicas, effective desired) + maxSurge.
+	// External roles retain their target Spec clamp while old replicas overlap.
+	RolloutScaleDownDeferred RolloutScaleDownPolicy = "Deferred"
 
-	// RolloutScalingImmediate considers the replica target change immediately,
-	// subject to the direction's availability and startup safeguards.
-	RolloutScalingImmediate RolloutScalingPolicy = "Immediate"
-)
-
-// RolloutScaleDownPolicy is an alias for RolloutScalingPolicy.
-//
-// Deprecated: Use RolloutScalingPolicy.
-type RolloutScaleDownPolicy = RolloutScalingPolicy
-
-const (
-	// RolloutScaleDownDeferred is an alias for RolloutScalingDeferred.
-	//
-	// Deprecated: Use RolloutScalingDeferred.
-	RolloutScaleDownDeferred = RolloutScalingDeferred
-
-	// RolloutScaleDownImmediate is an alias for RolloutScalingImmediate.
-	//
-	// Deprecated: Use RolloutScalingImmediate.
-	RolloutScaleDownImmediate = RolloutScalingImmediate
+	// RolloutScaleDownImmediate considers scale-down during the rollout with a
+	// surge ceiling of desired + maxSurge. For roles still present in the target,
+	// old and target reductions use max(0, desired - maxUnavailable) as their
+	// availability floor. Safe old-revision drains are preferred; target
+	// replicas may shrink when old revisions must remain. Availability and
+	// startup protection can delay reductions: Immediate does not mean instant.
+	RolloutScaleDownImmediate RolloutScaleDownPolicy = "Immediate"
 )
 
 // DisaggregatedSetScalingPolicy configures how replica target changes interact
 // with DisaggregatedSet reconciliation.
 type DisaggregatedSetScalingPolicy struct {
-	// ScaleUpDuringRollout controls target growth while old revisions remain.
-	// Deferred preserves readiness-paced growth, without waiting for the entire
-	// rollout to finish. Immediate also tops up target replicas to desired minus
-	// replicas requested from all old revisions of the same role. Loading groups
-	// count, so readiness loss alone does not trigger extra growth.
-	// Old-revision retirement checks are unchanged.
-	// Renamed-role replacement limits still apply.
-	// +optional
-	// +kubebuilder:default=Deferred
-	ScaleUpDuringRollout RolloutScalingPolicy `json:"scaleUpDuringRollout,omitempty"`
-
 	// ScaleDownDuringRollout controls demand-driven target replica reductions.
 	// Deferred waits until old revisions finish draining. Immediate considers
 	// reductions during the rollout, preferring safe old-revision drains.
 	// Both policies allow scale-up and old-revision drains within rollout bounds.
-	// Deferred uses max(initial old replicas, effective desired) + maxSurge as
-	// the surge ceiling. External roles retain at least the target's current Spec
-	// as effective desired while old replicas of that role remain.
-	// Immediate uses desired + maxSurge as the surge ceiling and may shrink
-	// target replicas when old revisions must remain. Under both policies,
-	// reductions of roles still present preserve max(0, effective desired -
-	// maxUnavailable) Ready replicas, or avoid worsening an existing shortfall.
-	// Renamed-role surplus recovery uses the same availability and scheduled-startup
-	// protection as other target reductions. These safeguards may delay
-	// reductions: Immediate does not mean instant deletion.
 	// +optional
 	// +kubebuilder:default=Deferred
-	ScaleDownDuringRollout RolloutScalingPolicy `json:"scaleDownDuringRollout,omitempty"`
-
-	// SubRoleScaleDelaySeconds batches scale updates within a fixed window for LWS
-	// pools with multiple sub-roles and at least one External scaler. Defaults to 2
-	// seconds (range 0 to 60); zero disables it. Scaling from zero and rollouts bypass
-	// the delay. Controller restarts reset the window.
-	// +optional
-	// +kubebuilder:default=2
-	// +kubebuilder:validation:Minimum=0
-	// +kubebuilder:validation:Maximum=60
-	SubRoleScaleDelaySeconds *int32 `json:"subRoleScaleDelaySeconds,omitempty"`
+	ScaleDownDuringRollout RolloutScaleDownPolicy `json:"scaleDownDuringRollout,omitempty"`
 }
 
 // DisaggregatedSubRoleSpec defines a scaling and routing pool sharing its parent's templates.
@@ -279,9 +241,8 @@ type DisaggregatedSetSpec struct {
 	// +kubebuilder:validation:Maximum=100
 	Slices *int32 `json:"slices,omitempty"`
 
-	// ScalingPolicy controls scale-up and scale-down during rolling updates.
-	// Omit it to use Deferred for both directions: readiness-paced growth and
-	// target reductions after old revisions drain.
+	// ScalingPolicy controls scale-down during rolling updates. Omit it to
+	// preserve the default Deferred behavior.
 	// +optional
 	ScalingPolicy *DisaggregatedSetScalingPolicy `json:"scalingPolicy,omitempty"`
 
@@ -336,13 +297,6 @@ type SubRoleStatus struct {
 	// +optional
 	DesiredReplicas *int32 `json:"desiredReplicas,omitempty"`
 
-	// MinAvailableReplicas is the availability floor of this sub-role, totalled
-	// across slices: in each slice, desiredReplicas minus its resolved
-	// maxUnavailable, and never below zero. It is unset while desiredReplicas is
-	// unknown. The MinimumReplicasAvailable condition is judged against it.
-	// +optional
-	MinAvailableReplicas *int32 `json:"minAvailableReplicas,omitempty"`
-
 	// Replicas is the number of replica groups assigned to this sub-role.
 	// +optional
 	Replicas int32 `json:"replicas,omitempty"`
@@ -350,12 +304,6 @@ type SubRoleStatus struct {
 	// ReadyReplicas counts Ready groups with a coherent whole-group assignment.
 	// +optional
 	ReadyReplicas int32 `json:"readyReplicas,omitempty"`
-
-	// AvailableReplicas counts the Ready groups that can serve requests: those
-	// in a revision of a slice in which every role that revision requires has
-	// at least one Ready group. It never exceeds ReadyReplicas.
-	// +optional
-	AvailableReplicas int32 `json:"availableReplicas,omitempty"`
 
 	// UpdatedReplicas counts groups belonging to the latest revision.
 	// +optional
@@ -377,15 +325,6 @@ type RoleStatus struct {
 	// +optional
 	DesiredReplicas *int32 `json:"desiredReplicas,omitempty"`
 
-	// MinAvailableReplicas is the availability floor of this role, totalled
-	// across slices: in each slice, desiredReplicas minus its resolved
-	// maxUnavailable, and never below zero. A partitioned role reports the sum
-	// of its sub-role floors. It is unset while any of those targets is unknown.
-	// The MinimumReplicasAvailable condition is judged against it. During a
-	// Deferred rollout the controller may protect more Ready replicas than this.
-	// +optional
-	MinAvailableReplicas *int32 `json:"minAvailableReplicas,omitempty"`
-
 	// Replicas is the total number of replicas for this role.
 	// +optional
 	Replicas int32 `json:"replicas,omitempty"`
@@ -394,13 +333,6 @@ type RoleStatus struct {
 	// Sub-role readiness requires a coherent assignment across the whole group.
 	// +optional
 	ReadyReplicas int32 `json:"readyReplicas,omitempty"`
-
-	// AvailableReplicas counts the Ready replicas that can serve requests: those
-	// in a revision of a slice in which every role that revision requires has
-	// at least one Ready replica. A Ready Prefill cannot serve without a Ready
-	// Decode of the same revision and slice. It never exceeds ReadyReplicas.
-	// +optional
-	AvailableReplicas int32 `json:"availableReplicas,omitempty"`
 
 	// UpdatedReplicas is the number of replicas updated to the latest revision.
 	// +optional
@@ -461,14 +393,6 @@ const (
 	// desired replica count, or has replicas that are not ready or not updated to
 	// the current revision.
 	DisaggregatedSetProgressing DisaggregatedSetConditionType = "Progressing"
-
-	// DisaggregatedSetMinimumReplicasAvailable means every role and sub-role has
-	// at least minAvailableReplicas available replicas. Unlike Available, it
-	// stays True during scale-ups and rollouts that remain within each role's
-	// maxUnavailable budget. It is False while any role is below a known floor,
-	// and otherwise Unknown while any replica target is unknown.
-	DisaggregatedSetMinimumReplicasAvailable DisaggregatedSetConditionType = "MinimumReplicasAvailable"
-
 	// DisaggregatedSetSubRolesAssigned means every live group of a partitioned
 	// role has a consistent assignment on all of its observed members.
 	DisaggregatedSetSubRolesAssigned DisaggregatedSetConditionType = "SubRolesAssigned"

@@ -22,7 +22,6 @@ import (
 	"math"
 	"strconv"
 
-	corev1 "k8s.io/api/core/v1"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	meta "k8s.io/apimachinery/pkg/api/meta"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
@@ -37,11 +36,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	v1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
-	"sigs.k8s.io/lws/pkg/computedomain"
 	"sigs.k8s.io/lws/pkg/features"
 	"sigs.k8s.io/lws/pkg/schedulerprovider"
-	"sigs.k8s.io/lws/pkg/utils"
-	accelerator "sigs.k8s.io/lws/pkg/utils/accelerators"
 )
 
 type LeaderWorkerSetWebhook struct {
@@ -137,22 +133,14 @@ var _ admission.Validator[*v1.LeaderWorkerSet] = &LeaderWorkerSetWebhook{}
 // ValidateCreate implements admission.Validator[*v1.LeaderWorkerSet] so a webhook will be registered for the type
 func (r *LeaderWorkerSetWebhook) ValidateCreate(ctx context.Context, lws *v1.LeaderWorkerSet) (admission.Warnings, error) {
 	allErrs := r.generalValidate(lws)
-	allErrs = append(allErrs, ValidateTPUSubGroupOnWrite(field.NewPath("spec"), nil, &lws.Spec)...)
 	allErrs = append(allErrs, r.validateScheduling(ctx, nil, lws)...)
-	allErrs = append(allErrs, r.validateVolcanoTopology(nil, lws)...)
-	warnings, cdErrs := r.validateComputeDomain(nil, lws)
-	allErrs = append(allErrs, cdErrs...)
-	return append(warnings, placementPolicyWarnings(lws)...), allErrs.ToAggregate()
+	return nil, allErrs.ToAggregate()
 }
 
 // ValidateUpdate implements admission.Validator[*v1.LeaderWorkerSet] so a webhook will be registered for the type
 func (r *LeaderWorkerSetWebhook) ValidateUpdate(ctx context.Context, oldLws, newLws *v1.LeaderWorkerSet) (admission.Warnings, error) {
 	allErrs := r.generalValidate(newLws)
-	allErrs = append(allErrs, ValidateTPUSubGroupOnWrite(field.NewPath("spec"), &oldLws.Spec, &newLws.Spec)...)
 	allErrs = append(allErrs, r.validateScheduling(ctx, oldLws, newLws)...)
-	allErrs = append(allErrs, r.validateVolcanoTopology(oldLws, newLws)...)
-	warnings, cdErrs := r.validateComputeDomain(oldLws, newLws)
-	allErrs = append(allErrs, cdErrs...)
 	specPath := field.NewPath("spec")
 	subGroupSizePath := specPath.Child("leaderWorkerTemplate", "subGroupPolicy", "subGroupSize")
 	newSubGroupPolicy := newLws.Spec.LeaderWorkerTemplate.SubGroupPolicy
@@ -179,35 +167,7 @@ func (r *LeaderWorkerSetWebhook) ValidateUpdate(ctx context.Context, oldLws, new
 		allErrs = append(allErrs, field.Invalid(specPath.Child("podTerminationPolicy"), newLws.Spec.PodTerminationPolicy, "podTerminationPolicy is immutable"))
 	}
 
-	return append(warnings, placementPolicyWarnings(newLws)...), allErrs.ToAggregate()
-}
-
-func (r *LeaderWorkerSetWebhook) validateVolcanoTopology(oldLws, lws *v1.LeaderWorkerSet) field.ErrorList {
-	if r.SchedulerProvider != schedulerprovider.Volcano {
-		return nil
-	}
-	if oldLws != nil {
-		// Allow unrelated updates to objects that already have invalid annotations.
-		unchanged := true
-		for _, key := range []string{
-			schedulerprovider.VolcanoNetworkTopologyTierAnnotationKey,
-			schedulerprovider.VolcanoNetworkTopologyModeAnnotationKey,
-		} {
-			oldValue, oldSet := oldLws.Annotations[key]
-			newValue, newSet := lws.Annotations[key]
-			if oldSet != newSet || oldValue != newValue {
-				unchanged = false
-				break
-			}
-		}
-		if unchanged {
-			return nil
-		}
-	}
-	if _, err := schedulerprovider.NetworkTopologyFromAnnotations(lws); err != nil {
-		return field.ErrorList{field.Invalid(field.NewPath("metadata", "annotations"), field.OmitValueType{}, err.Error())}
-	}
-	return nil
+	return nil, allErrs.ToAggregate()
 }
 
 func (r *LeaderWorkerSetWebhook) validateScheduling(ctx context.Context, oldLws, lws *v1.LeaderWorkerSet) field.ErrorList {
@@ -398,8 +358,6 @@ func ValidateLeaderWorkerSetTemplate(specPath, metadataPath *field.Path, lws *v1
 			allErrs = append(allErrs, field.Invalid(metadataPath.Child("annotations", v1.SubGroupExclusiveKeyAnnotationKey), value, "cannot have subgroup-exclusive-topology without subGroupSize set"))
 		}
 	}
-	allErrs = append(allErrs, validatePlacementPolicy(specPath, lws)...)
-	allErrs = append(allErrs, validatePlacementPolicyAnnotations(specPath.Child("placementPolicy"), lws)...)
 	allErrs = append(allErrs, ValidateMaxGroupRestarts(specPath, &lws.Spec)...)
 	allErrs = append(allErrs, ValidateRestartBackoff(specPath, &lws.Spec)...)
 	allErrs = append(allErrs, ValidateGroupIdentity(specPath, &lws.Spec)...)
@@ -409,28 +367,6 @@ func ValidateLeaderWorkerSetTemplate(specPath, metadataPath *field.Path, lws *v1
 
 // ValidateRollingUpdateBudget validates rollout budgets for a resolved replica count.
 func ValidateRollingUpdateBudget(rollout *v1.RollingUpdateConfiguration, replicas int32, path *field.Path) field.ErrorList {
-	if replicas == 0 {
-		return validateRollingUpdateBudget(rollout, path, nil)
-	}
-	return validateRollingUpdateBudget(rollout, path, func(value *intstr.IntOrString, roundUp bool) (int, error) {
-		return intstr.GetScaledValueFromIntOrPercent(value, int(replicas), roundUp)
-	})
-}
-
-// ValidateUnknownTargetRollingUpdateBudget validates rollout budgets whose replica
-// target is unknown: maxSurge and maxUnavailable are rejected only when both are zero.
-func ValidateUnknownTargetRollingUpdateBudget(rollout *v1.RollingUpdateConfiguration, path *field.Path) field.ErrorList {
-	return validateRollingUpdateBudget(rollout, path, func(value *intstr.IntOrString, _ bool) (int, error) {
-		if percent, isPercent := getPercentValue(*value); isPercent {
-			return percent, nil
-		}
-		return value.IntValue(), nil
-	})
-}
-
-// validateRollingUpdateBudget validates each budget's format and, when resolve is
-// set, rejects maxSurge and maxUnavailable that both resolve to zero.
-func validateRollingUpdateBudget(rollout *v1.RollingUpdateConfiguration, path *field.Path, resolve func(value *intstr.IntOrString, roundUp bool) (int, error)) field.ErrorList {
 	if rollout == nil {
 		return nil
 	}
@@ -441,14 +377,14 @@ func validateRollingUpdateBudget(rollout *v1.RollingUpdateConfiguration, path *f
 	allErrs = append(allErrs, IsNotMoreThan100Percent(rollout.MaxUnavailable, maxUnavailablePath)...)
 	allErrs = append(allErrs, ValidatePositiveIntOrPercent(rollout.MaxSurge, maxSurgePath)...)
 	allErrs = append(allErrs, IsNotMoreThan100Percent(rollout.MaxSurge, maxSurgePath)...)
-	if len(allErrs) > 0 || resolve == nil {
+	if len(allErrs) > 0 || replicas == 0 {
 		return allErrs
 	}
-	maxUnavailableValue, err := resolve(&rollout.MaxUnavailable, false)
+	maxUnavailableValue, err := intstr.GetScaledValueFromIntOrPercent(&rollout.MaxUnavailable, int(replicas), false)
 	if err != nil {
 		allErrs = append(allErrs, field.Invalid(maxUnavailablePath, rollout.MaxUnavailable, "invalid value"))
 	}
-	maxSurgeValue, err := resolve(&rollout.MaxSurge, true)
+	maxSurgeValue, err := intstr.GetScaledValueFromIntOrPercent(&rollout.MaxSurge, int(replicas), true)
 	if err != nil {
 		allErrs = append(allErrs, field.Invalid(maxSurgePath, rollout.MaxSurge, "invalid value"))
 	}
@@ -589,7 +525,7 @@ func ValidateGroupIdentity(specPath *field.Path, spec *v1.LeaderWorkerSetSpec) f
 // of the group key. The worker StatefulSet is named after that host name, and
 // its pods get a controller-revision-hash label that adds another "-" plus up to 10.
 func HashNameSuffixLen(spec *v1.LeaderWorkerSetSpec) int {
-	const hostnameSuffixLen, revisionLabelSuffixLen = 1 + HashDNSPrefixLength, 11
+	const hostnameSuffixLen, revisionLabelSuffixLen = 1 + hashDNSPrefixLength, 11
 	if spec.LeaderWorkerTemplate.Size != nil && *spec.LeaderWorkerTemplate.Size > 1 {
 		return hostnameSuffixLen + revisionLabelSuffixLen
 	}
@@ -691,329 +627,4 @@ func ValidateSubGroupPolicy(specPath *field.Path, spec *v1.LeaderWorkerSetSpec) 
 		allErrs = append(allErrs, field.Invalid(subGroupSizePath, subGroupSize, "size-1 must be divisible by subGroupSize when using LeaderExcluded"))
 	}
 	return allErrs
-}
-
-// validateTPUSubGroupPolicy rejects subgroup layouts whose pod labels and TPU
-// env injection describe different partitions, or that cannot admit a TPU
-// leader. See https://github.com/kubernetes-sigs/lws/issues/1284.
-//
-// A pod is injected only when its TPU container does not already set
-// TPU_WORKER_HOSTNAMES or TPU_WORKER_ID. LeaderExcluded with a TPU leader is
-// rejected when any pod is still injected: the leader has no subgroup-index
-// label, and workers are labeled without the leader while injection still
-// writes the leader into their hostname list. Otherwise subGroupSize 1 is
-// always one pod per subgroup. With a larger subgroup, leader-extra size
-// ((size-1) divisible, which implies size is not) breaks injection when both
-// pods request TPUs, and divisible size breaks it when only workers do.
-func validateTPUSubGroupPolicy(specPath *field.Path, spec *v1.LeaderWorkerSetSpec) field.ErrorList {
-	policy := spec.LeaderWorkerTemplate.SubGroupPolicy
-	if policy == nil || policy.SubGroupSize == nil || *policy.SubGroupSize < 1 {
-		return nil
-	}
-	subGroupSize := *policy.SubGroupSize
-	size := ptr.Deref(spec.LeaderWorkerTemplate.Size, 1)
-	leaderSpec := leaderPodSpec(spec)
-	workerSpec := spec.LeaderWorkerTemplate.WorkerTemplate.Spec
-	leaderTPU := accelerator.PodRequestsTPUs(leaderSpec)
-	workerTPU := accelerator.PodRequestsTPUs(workerSpec)
-	leaderInjected := !tpuInjectionSkipped(leaderSpec)
-	workerInjected := !tpuInjectionSkipped(workerSpec)
-	leaderExcluded := policy.Type != nil && *policy.Type == v1.SubGroupPolicyTypeLeaderExcluded
-	subGroupSizePath := specPath.Child("leaderWorkerTemplate", "subGroupPolicy", "subGroupSize")
-	// subGroupSize > 1 precedes the remainder, so subGroupSize 0 cannot reach it.
-	// For that range, (size-1) divisible already implies size is not.
-	partitionSized := subGroupSize > 1 && size >= subGroupSize
-
-	var allErrs field.ErrorList
-	switch {
-	case leaderTPU && leaderExcluded && (leaderInjected || workerInjected):
-		allErrs = append(allErrs, field.Invalid(
-			specPath.Child("leaderWorkerTemplate", "subGroupPolicy", "subGroupPolicyType"), *policy.Type,
-			"LeaderExcluded cannot be used when the leader requests google.com/tpu"))
-	case leaderTPU && workerTPU && partitionSized && (size-1)%subGroupSize == 0 && (leaderInjected || workerInjected):
-		allErrs = append(allErrs, field.Invalid(subGroupSizePath, subGroupSize,
-			"size must be divisible by subGroupSize when both leader and workers request google.com/tpu"))
-	case !leaderTPU && workerInjected && !leaderExcluded && partitionSized && size%subGroupSize == 0:
-		allErrs = append(allErrs, field.Invalid(subGroupSizePath, subGroupSize,
-			"the TPU env and subgroup label partitions diverge when size is divisible by subGroupSize and the leader requests no google.com/tpu while the workers do; use size = k*subGroupSize + 1 (optionally with subGroupPolicy.subGroupPolicyType: LeaderExcluded)"))
-	}
-	return allErrs
-}
-
-// ValidateTPUSubGroupOnWrite checks TPU subgroup partitions for a create
-// (oldSpec nil) or an update. A spec that already fails stays writable, so
-// annotation cleanup, replica changes, and finalizer removal still succeed.
-// A spec that passes cannot be updated into a failing one.
-func ValidateTPUSubGroupOnWrite(specPath *field.Path, oldSpec, newSpec *v1.LeaderWorkerSetSpec) field.ErrorList {
-	if oldSpec != nil && len(validateTPUSubGroupPolicy(specPath, oldSpec)) > 0 {
-		return nil
-	}
-	return validateTPUSubGroupPolicy(specPath, newSpec)
-}
-
-func leaderPodSpec(spec *v1.LeaderWorkerSetSpec) corev1.PodSpec {
-	if spec.LeaderWorkerTemplate.LeaderTemplate != nil {
-		return spec.LeaderWorkerTemplate.LeaderTemplate.Spec
-	}
-	return spec.LeaderWorkerTemplate.WorkerTemplate.Spec
-}
-
-// tpuInjectionSkipped reports whether addTPUVariablesSubGroup returns before
-// reading subgroup labels. A pod with no TPU container takes that path too.
-func tpuInjectionSkipped(spec corev1.PodSpec) bool {
-	container := firstContainerRequestingTPUs(spec.Containers)
-	if container == nil {
-		container = firstContainerRequestingTPUs(spec.InitContainers)
-	}
-	if container == nil {
-		return true
-	}
-	for _, env := range container.Env {
-		if env.Name == accelerator.TpuWorkerHostNames || env.Name == accelerator.TpuWorkerId {
-			return true
-		}
-	}
-	return false
-}
-
-func firstContainerRequestingTPUs(containers []corev1.Container) *corev1.Container {
-	for i := range containers {
-		if accelerator.ContainersRequestTPUs(containers[i]) {
-			return &containers[i]
-		}
-	}
-	return nil
-}
-
-func (r *LeaderWorkerSetWebhook) validateComputeDomain(oldLws, lws *v1.LeaderWorkerSet) (admission.Warnings, field.ErrorList) {
-	var allErrs field.ErrorList
-	var warnings admission.Warnings
-	annPath := field.NewPath("metadata", "annotations").Key(v1.AutoComputeDomainAnnotationKey)
-	templatePath := field.NewPath("spec", "leaderWorkerTemplate")
-
-	allErrs = append(allErrs, ValidateTemplateComputeDomainContainers(templatePath.Child("leaderTemplate"), lws.Spec.LeaderWorkerTemplate.LeaderTemplate)...)
-	allErrs = append(allErrs, ValidateTemplateComputeDomainContainers(templatePath.Child("workerTemplate"), &lws.Spec.LeaderWorkerTemplate.WorkerTemplate)...)
-	var oldLeaderTpl, oldWorkerTpl *corev1.PodTemplateSpec
-	if oldLws != nil {
-		oldLeaderTpl = oldLws.Spec.LeaderWorkerTemplate.LeaderTemplate
-		oldWorkerTpl = &oldLws.Spec.LeaderWorkerTemplate.WorkerTemplate
-	}
-	allErrs = append(allErrs, ValidateTemplateInternalComputeDomainAnnotations(templatePath.Child("leaderTemplate"), lws.Spec.LeaderWorkerTemplate.LeaderTemplate, oldLeaderTpl)...)
-	allErrs = append(allErrs, ValidateTemplateInternalComputeDomainAnnotations(templatePath.Child("workerTemplate"), &lws.Spec.LeaderWorkerTemplate.WorkerTemplate, oldWorkerTpl)...)
-
-	val, set := lws.Annotations[v1.AutoComputeDomainAnnotationKey]
-	if !set {
-		return nil, allErrs
-	}
-	if val != v1.AutoComputeDomainEnabled && val != v1.AutoComputeDomainDisabled {
-		allErrs = append(allErrs, field.NotSupported(annPath, val, []string{v1.AutoComputeDomainEnabled, v1.AutoComputeDomainDisabled}))
-		return nil, allErrs
-	}
-	if val != v1.AutoComputeDomainEnabled {
-		return nil, allErrs
-	}
-
-	newOptIn := oldLws == nil || oldLws.Annotations[v1.AutoComputeDomainAnnotationKey] != v1.AutoComputeDomainEnabled
-	if newOptIn {
-		if !features.Enabled(features.AutoComputeDomain) {
-			allErrs = append(allErrs, field.Forbidden(annPath, "requires the AutoComputeDomain feature gate"))
-		} else if err := computedomain.VerifyAPI(r.RESTMapper); err != nil {
-			allErrs = append(allErrs, field.Forbidden(annPath, err.Error()))
-		}
-	}
-
-	allErrs = append(allErrs, ValidateReservedComputeDomainClaim(templatePath.Child("leaderTemplate"), lws.Spec.LeaderWorkerTemplate.LeaderTemplate)...)
-	allErrs = append(allErrs, ValidateReservedComputeDomainClaim(templatePath.Child("workerTemplate"), &lws.Spec.LeaderWorkerTemplate.WorkerTemplate)...)
-
-	if len(allErrs) == 0 && !computedomain.LWSNeedsReplicaDomain(lws) {
-		warnings = append(warnings, fmt.Sprintf(
-			"%s is enabled, but neither leaderTemplate nor workerTemplate has containers requesting %s or listed in %s",
-			v1.AutoComputeDomainAnnotationKey,
-			computedomain.NvidiaGPUResourceName,
-			v1.ComputeDomainContainersAnnotationKey,
-		))
-	}
-	return warnings, allErrs
-}
-
-// ValidateTemplateComputeDomainContainers validates the optional
-// compute-domain-containers annotation on a PodTemplateSpec. Exported for
-// DisaggregatedSet webhook reuse.
-func ValidateTemplateComputeDomainContainers(templatePath *field.Path, tpl *corev1.PodTemplateSpec) field.ErrorList {
-	if tpl == nil {
-		return nil
-	}
-	raw, exists := tpl.Annotations[v1.ComputeDomainContainersAnnotationKey]
-	if !exists {
-		return nil
-	}
-	if _, err := computedomain.TargetedContainerNames(&tpl.Spec, tpl.Annotations); err != nil {
-		return field.ErrorList{
-			field.Invalid(templatePath.Child("metadata", "annotations").Key(v1.ComputeDomainContainersAnnotationKey), raw, err.Error()),
-		}
-	}
-	return nil
-}
-
-// ValidateTemplateInternalComputeDomainAnnotations rejects the controller-managed
-// compute-domain-prefix and compute-domain-name annotations on a user
-// PodTemplateSpec. The pod webhook derives ComputeDomain names from them, so a
-// user-set value could put all replicas into one ComputeDomain or reference one
-// that is never created. A value unchanged from oldTpl is allowed so objects
-// that already carry it remain updatable. Exported for DisaggregatedSet webhook
-// reuse.
-func ValidateTemplateInternalComputeDomainAnnotations(templatePath *field.Path, tpl, oldTpl *corev1.PodTemplateSpec) field.ErrorList {
-	if tpl == nil {
-		return nil
-	}
-	var allErrs field.ErrorList
-	for _, key := range []string{v1.ComputeDomainPrefixAnnotationKey, v1.ComputeDomainNameAnnotationKey} {
-		val, exists := tpl.Annotations[key]
-		if !exists {
-			continue
-		}
-		if oldTpl != nil {
-			if oldVal, oldExists := oldTpl.Annotations[key]; oldExists && oldVal == val {
-				continue
-			}
-		}
-		allErrs = append(allErrs, field.Forbidden(
-			templatePath.Child("metadata", "annotations").Key(key),
-			"is managed by the LeaderWorkerSet controller and cannot be set",
-		))
-	}
-	return allErrs
-}
-
-// ValidateReservedComputeDomainClaim rejects user-defined pod.spec.resourceClaims
-// entries using the reserved LWS ComputeDomain channel claim name. Exported for
-// DisaggregatedSet webhook reuse.
-func ValidateReservedComputeDomainClaim(templatePath *field.Path, tpl *corev1.PodTemplateSpec) field.ErrorList {
-	if tpl == nil {
-		return nil
-	}
-	var allErrs field.ErrorList
-	for i := range tpl.Spec.ResourceClaims {
-		if tpl.Spec.ResourceClaims[i].Name == computedomain.ChannelClaimName {
-			allErrs = append(allErrs, field.Forbidden(
-				templatePath.Child("spec", "resourceClaims").Index(i).Child("name"),
-				fmt.Sprintf("%q is reserved when auto-compute-domain is enabled", computedomain.ChannelClaimName),
-			))
-		}
-	}
-	return allErrs
-}
-
-// validatePlacementPolicy validates what the CRD schema cannot: that each
-// topology is a valid label key, that subgroup placement has subgroups to place,
-// and that the group and subgroup levels use different keys. With the same key,
-// each subgroup would need its own domain inside the single domain of its group,
-// which cannot schedule once a group has more than one subgroup, and is
-// redundant otherwise. The keys are compared after resolving each level from
-// the field or its annotation, so a level set through an annotation is checked
-// too. The check runs only when placementPolicy is set, so objects that use only
-// the annotations are validated as before.
-func validatePlacementPolicy(specPath *field.Path, lws *v1.LeaderWorkerSet) field.ErrorList {
-	allErrs := field.ErrorList{}
-	policy := lws.Spec.PlacementPolicy
-	if policy == nil {
-		return allErrs
-	}
-	policyPath := specPath.Child("placementPolicy")
-	subGroupPath := policyPath.Child("subGroup")
-	allErrs = append(allErrs, validateTopologyKey(policy.Topology, policyPath.Child("topology"))...)
-	subGroupFromField := false
-	if policy.SubGroup != nil {
-		allErrs = append(allErrs, validateTopologyKey(policy.SubGroup.Topology, subGroupPath.Child("topology"))...)
-		subGroupFromField = policy.SubGroup.Type == v1.PlacementExclusiveTopology
-		if subGroupFromField && lws.Spec.LeaderWorkerTemplate.SubGroupPolicy == nil {
-			allErrs = append(allErrs, field.Invalid(subGroupPath, policy.SubGroup, "requires leaderWorkerTemplate.subGroupPolicy"))
-		}
-	}
-	groupKey, group := utils.ExclusiveTopologyKey(lws)
-	subGroupKey, subGroup := utils.SubGroupExclusiveTopologyKey(lws)
-	if group && subGroup && groupKey == subGroupKey {
-		path := policyPath.Child("topology")
-		if subGroupFromField {
-			path = subGroupPath.Child("topology")
-		}
-		allErrs = append(allErrs, field.Invalid(path, subGroupKey, "group and subgroup exclusive placement must use different topology keys"))
-	}
-	return allErrs
-}
-
-func validateTopologyKey(topology string, fldPath *field.Path) field.ErrorList {
-	allErrs := field.ErrorList{}
-	if topology == "" {
-		// The CRD schema requires topology when the type needs one.
-		return allErrs
-	}
-	for _, msg := range utilvalidation.IsQualifiedName(topology) {
-		allErrs = append(allErrs, field.Invalid(fldPath, topology, msg))
-	}
-	return allErrs
-}
-
-// validatePlacementPolicyAnnotations rejects an ExclusiveTopology placement
-// that disagrees with the exclusive-topology annotation of the same level. A
-// matching pair is accepted so a value can be moved from the annotation to the
-// field in two steps. A level whose type is None falls back to the annotation,
-// since the API server defaults the type whenever placementPolicy is set.
-func validatePlacementPolicyAnnotations(policyPath *field.Path, lws *v1.LeaderWorkerSet) field.ErrorList {
-	policy := lws.Spec.PlacementPolicy
-	if policy == nil {
-		return nil
-	}
-	allErrs := validatePlacementPolicyAnnotation(policy.Type, policy.Topology, lws.Annotations[v1.ExclusiveKeyAnnotationKey],
-		v1.ExclusiveKeyAnnotationKey, policyPath.Child("topology"))
-	if policy.SubGroup != nil {
-		allErrs = append(allErrs, validatePlacementPolicyAnnotation(policy.SubGroup.Type, policy.SubGroup.Topology, lws.Annotations[v1.SubGroupExclusiveKeyAnnotationKey],
-			v1.SubGroupExclusiveKeyAnnotationKey, policyPath.Child("subGroup", "topology"))...)
-	}
-	return allErrs
-}
-
-func validatePlacementPolicyAnnotation(placementType v1.PlacementType, topology, annotationValue, annotation string, fldPath *field.Path) field.ErrorList {
-	if placementType != v1.PlacementExclusiveTopology || annotationValue == "" || topology == annotationValue {
-		return nil
-	}
-	return field.ErrorList{field.Invalid(fldPath, topology, fmt.Sprintf("conflicts with annotation %s=%s", annotation, annotationValue))}
-}
-
-// kueueTopologyAnnotations are the pod template annotations that request Kueue
-// topology-aware scheduling.
-var kueueTopologyAnnotations = []string{
-	"kueue.x-k8s.io/podset-required-topology",
-	"kueue.x-k8s.io/podset-preferred-topology",
-	"kueue.x-k8s.io/podset-unconstrained-topology",
-}
-
-// placementPolicyWarnings warns about the deprecated exclusive-topology
-// annotations, and about exclusive placement on a template that also requests
-// Kueue topology-aware scheduling, which does not see the injected affinity.
-func placementPolicyWarnings(lws *v1.LeaderWorkerSet) admission.Warnings {
-	var warnings admission.Warnings
-	if _, found := lws.Annotations[v1.ExclusiveKeyAnnotationKey]; found {
-		warnings = append(warnings, fmt.Sprintf("annotation %s is deprecated, use spec.placementPolicy instead", v1.ExclusiveKeyAnnotationKey))
-	}
-	if _, found := lws.Annotations[v1.SubGroupExclusiveKeyAnnotationKey]; found {
-		warnings = append(warnings, fmt.Sprintf("annotation %s is deprecated, use spec.placementPolicy.subGroup instead", v1.SubGroupExclusiveKeyAnnotationKey))
-	}
-	_, exclusive := utils.ExclusiveTopologyKey(lws)
-	_, subGroupExclusive := utils.SubGroupExclusiveTopologyKey(lws)
-	if !exclusive && !subGroupExclusive {
-		return warnings
-	}
-	templates := []*corev1.PodTemplateSpec{&lws.Spec.LeaderWorkerTemplate.WorkerTemplate}
-	if lws.Spec.LeaderWorkerTemplate.LeaderTemplate != nil {
-		templates = append(templates, lws.Spec.LeaderWorkerTemplate.LeaderTemplate)
-	}
-	for _, template := range templates {
-		for _, annotation := range kueueTopologyAnnotations {
-			if _, found := template.Annotations[annotation]; found {
-				return append(warnings, fmt.Sprintf("exclusive placement is combined with %s: Kueue topology-aware scheduling does not account for the affinity that exclusive placement injects, so a group can be assigned a domain it cannot schedule in", annotation))
-			}
-		}
-	}
-	return warnings
 }

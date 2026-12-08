@@ -28,8 +28,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
-	"sigs.k8s.io/lws/pkg/computedomain"
-	"sigs.k8s.io/lws/pkg/features"
 	"sigs.k8s.io/lws/pkg/schedulerprovider"
 	"sigs.k8s.io/lws/pkg/utils"
 	acceleratorutils "sigs.k8s.io/lws/pkg/utils/accelerators"
@@ -190,8 +188,7 @@ func (p *PodWebhook) Default(ctx context.Context, pod *corev1.Pod) error {
 			if pod.Annotations[leaderworkerset.GroupIdentityAnnotationKey] == string(leaderworkerset.GroupIdentityHash) {
 				subGroupKeyInput = pod.Labels[leaderworkerset.GroupUniqueHashLabelKey]
 			}
-			leaderExcluded := pod.Annotations[leaderworkerset.SubGroupPolicyTypeAnnotationKey] == string(leaderworkerset.SubGroupPolicyTypeLeaderExcluded)
-			subGroupIndexKey := getSubGroupIndex(podCount, subGroupSizeInt, workerIndex, leaderExcluded)
+			subGroupIndexKey := getSubGroupIndex(podCount, subGroupSizeInt, workerIndex)
 			pod.Labels[leaderworkerset.SubGroupIndexLabelKey] = subGroupIndexKey
 			subGroupUniqueKey := genGroupUniqueKey(subGroupKeyInput, subGroupIndexKey)
 			pod.Labels[leaderworkerset.SubGroupUniqueHashLabelKey] = subGroupUniqueKey
@@ -208,12 +205,6 @@ func (p *PodWebhook) Default(ctx context.Context, pod *corev1.Pod) error {
 		}
 	} else if pod.Annotations[schedulerprovider.WorkloadSchedulingAnnotationKey] != "" {
 		return fmt.Errorf("pod %s requests workload-aware scheduling but no scheduler provider is configured", pod.Name)
-	}
-
-	if features.Enabled(features.AutoComputeDomain) {
-		if err := computedomain.InjectPodClaims(pod); err != nil {
-			return err
-		}
 	}
 
 	// injecting env vars if needed
@@ -251,24 +242,27 @@ func genGroupUniqueKey(ns string, podName string) string {
 	return utils.Sha1Hash(fmt.Sprintf("%s/%s", ns, podName))
 }
 
-// HashDNSPrefixLength is how much of the group key goes into DNS facing names
+// hashDNSPrefixLength is how much of the group key goes into DNS facing names
 // (leader hostname, per-replica service name). 8 hex characters is 32 bits, the
 // same width as the pod template hash Deployments already rely on, and keeps
 // the LeaderWorkerSet's share of the 63 character name budgets large.
-const HashDNSPrefixLength = 8
+const hashDNSPrefixLength = 8
 
 // hashLeaderHostname is the host name of a hash identity leader: the lws name
 // plus a prefix of the group key, the same shape as worker and ordinal names.
 func hashLeaderHostname(lwsName, groupUniqueKey string) string {
 	key := groupUniqueKey
-	if len(key) > HashDNSPrefixLength {
-		key = key[:HashDNSPrefixLength]
+	if len(key) > hashDNSPrefixLength {
+		key = key[:hashDNSPrefixLength]
 	}
 	return fmt.Sprintf("%s-%s", lwsName, key)
 }
 
 // SetExclusiveAffinities set the pod affinity/anti-affinity
 func SetExclusiveAffinities(pod *corev1.Pod, groupUniqueKey string, topologyKey string, podAffinityKey string) {
+	if exclusiveAffinityApplied(*pod, topologyKey) {
+		return
+	}
 	if pod.Spec.Affinity == nil {
 		pod.Spec.Affinity = &corev1.Affinity{}
 	}
@@ -280,63 +274,56 @@ func SetExclusiveAffinities(pod *corev1.Pod, groupUniqueKey string, topologyKey 
 	}
 
 	// Pod affinity ensures the pods of this set land on the same topology domain.
-	if !hasExclusiveTerm(pod.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution, topologyKey, podAffinityKey) {
-		pod.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution = append(pod.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution,
-			corev1.PodAffinityTerm{
-				LabelSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
-					{
-						Key:      podAffinityKey,
-						Operator: metav1.LabelSelectorOpIn,
-						Values:   []string{groupUniqueKey},
-					},
-				}},
-				TopologyKey: topologyKey,
-			})
-	}
+	pod.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution = append(pod.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution,
+		corev1.PodAffinityTerm{
+			LabelSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+				{
+					Key:      podAffinityKey,
+					Operator: metav1.LabelSelectorOpIn,
+					Values:   []string{groupUniqueKey},
+				},
+			}},
+			TopologyKey: topologyKey,
+		})
 	// Pod anti-affinity ensures exclusively this set lands on the topology, preventing multiple sets per topology domain.
-	if !hasExclusiveTerm(pod.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution, topologyKey, podAffinityKey) {
-		pod.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution = append(pod.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution,
-			corev1.PodAffinityTerm{
-				LabelSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
-					{
-						Key:      podAffinityKey,
-						Operator: metav1.LabelSelectorOpExists,
-					},
-					{
-						Key:      podAffinityKey,
-						Operator: metav1.LabelSelectorOpNotIn,
-						Values:   []string{groupUniqueKey},
-					},
-				}},
-				TopologyKey: topologyKey,
-			})
-	}
+	pod.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution = append(pod.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution,
+		corev1.PodAffinityTerm{
+			LabelSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+				{
+					Key:      podAffinityKey,
+					Operator: metav1.LabelSelectorOpExists,
+				},
+				{
+					Key:      podAffinityKey,
+					Operator: metav1.LabelSelectorOpNotIn,
+					Values:   []string{groupUniqueKey},
+				},
+			}},
+			TopologyKey: topologyKey,
+		})
 }
 
-// hasExclusiveTerm reports whether the exclusive placement of one level is
-// already present: a term on topologyKey whose selector references
-// podAffinityKey. The label key is matched rather than the value it carries,
-// because a hash identity group derives a fresh key on every admission pass, so
-// a value comparison would append a second term and leave the pod unschedulable.
-func hasExclusiveTerm(terms []corev1.PodAffinityTerm, topologyKey, podAffinityKey string) bool {
-	for _, term := range terms {
-		if term.TopologyKey != topologyKey || term.LabelSelector == nil {
-			continue
-		}
-		for _, requirement := range term.LabelSelector.MatchExpressions {
-			if requirement.Key == podAffinityKey {
-				return true
-			}
+// exclusiveAffinityApplied return true if the exclusive placement terms have been applied
+func exclusiveAffinityApplied(pod corev1.Pod, topologyKey string) bool {
+	if pod.Spec.Affinity == nil || pod.Spec.Affinity.PodAffinity == nil || pod.Spec.Affinity.PodAntiAffinity == nil {
+		return false
+	}
+	hasAffinity := false
+	hasAntiAffinity := false
+	for _, podAffinityTerm := range pod.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
+		if podAffinityTerm.TopologyKey == topologyKey {
+			hasAffinity = true
 		}
 	}
-	return false
+	for _, term := range pod.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
+		if term.TopologyKey == topologyKey {
+			hasAntiAffinity = true
+		}
+	}
+	return hasAffinity && hasAntiAffinity
 }
 
-func getSubGroupIndex(podCount int, subGroupSize int, workerIndex int, leaderExcluded bool) string {
-	// LeaderExcluded: workers alone fill subgroups starting at 0 (see KEP-257).
-	if leaderExcluded {
-		return fmt.Sprint((workerIndex - 1) / subGroupSize)
-	}
+func getSubGroupIndex(podCount int, subGroupSize int, workerIndex int) string {
 	if (podCount-1)%subGroupSize == 0 && podCount%subGroupSize != 0 {
 		// Leader is considered as extra pod, it is part of the first group
 		return fmt.Sprint((workerIndex - 1) / subGroupSize)

@@ -42,10 +42,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
-	volcanov1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
-	"sigs.k8s.io/lws/pkg/schedulerprovider"
 	revisionutils "sigs.k8s.io/lws/pkg/utils/revision"
 	"sigs.k8s.io/lws/test/wrappers"
 )
@@ -268,48 +266,6 @@ func TestPodCtrlSyncGroupReadyCondition(t *testing.T) {
 				t.Errorf("unexpected pod conditions (-want,+got):\n%s", diff)
 			}
 		})
-	}
-}
-
-// The kubelet writes the pod's own conditions while the controller holds an
-// older copy of the pod. Setting the group-ready condition from that copy must
-// not remove them.
-func TestPodCtrlSyncGroupReadyConditionKeepsConcurrentConditions(t *testing.T) {
-	scheme := podCtrlTestScheme(t)
-	lws := podCtrlBasicLWS()
-	scheduled := corev1.PodCondition{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}
-	stale := podCtrlLeaderPod(lws, "test-lws-0")
-	stale.Status.Conditions = []corev1.PodCondition{scheduled}
-
-	stored := stale.DeepCopy()
-	stored.Status.Conditions = []corev1.PodCondition{
-		scheduled,
-		{Type: corev1.PodInitialized, Status: corev1.ConditionTrue},
-		{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
-		{Type: corev1.PodReady, Status: corev1.ConditionTrue},
-	}
-	c := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithObjects(stored).
-		WithStatusSubresource(&corev1.Pod{}).
-		Build()
-	reconciler := &PodReconciler{Client: c, Scheme: scheme, Record: events.NewFakeRecorder(1)}
-
-	if err := reconciler.syncGroupReadyCondition(context.Background(), stale, true); err != nil {
-		t.Fatalf("syncGroupReadyCondition() error = %v", err)
-	}
-
-	var got corev1.Pod
-	if err := c.Get(context.Background(), client.ObjectKeyFromObject(stored), &got); err != nil {
-		t.Fatalf("getting patched pod: %v", err)
-	}
-	want := append(stored.Status.Conditions, corev1.PodCondition{
-		Type: leaderworkerset.GroupReadyConditionType, Status: corev1.ConditionTrue, Reason: "WorkerStatefulSetReady",
-	})
-	byType := cmpopts.SortSlices(func(a, b corev1.PodCondition) bool { return a.Type < b.Type })
-	if diff := cmp.Diff(want, got.Status.Conditions, byType,
-		cmpopts.IgnoreFields(corev1.PodCondition{}, "LastTransitionTime")); diff != "" {
-		t.Errorf("unexpected pod conditions (-want,+got):\n%s", diff)
 	}
 }
 
@@ -688,26 +644,6 @@ func TestPodCtrlReconcilePodCreatesWorkerStatefulSet(t *testing.T) {
 	}
 }
 
-func TestPodCtrlCreatesWorkersAfterEnablingVolcano(t *testing.T) {
-	scheme := podCtrlTestScheme(t)
-	if err := volcanov1beta1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	lws := podCtrlBasicLWS()
-	leader := podCtrlLeaderPod(lws, "test-lws-0")
-	leader.Spec.SchedulerName = corev1.DefaultSchedulerName
-	revision := podCtrlRevisionFor(t, scheme, lws, leader)
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(lws, leader, revision).Build()
-	reconciler := NewPodReconciler(c, scheme, events.NewFakeRecorder(10), schedulerprovider.NewVolcanoProvider(c))
-
-	if _, err := reconciler.reconcilePod(context.Background(), podReconcileRequestForPod(leader, false)); err != nil {
-		t.Fatalf("reconcilePod() error = %v", err)
-	}
-	if _, found := podCtrlGetStatefulSet(t, c, client.ObjectKeyFromObject(leader)); !found {
-		t.Fatal("reconcilePod() did not create workers for the existing leader")
-	}
-}
-
 func TestPodCtrlReconcilePodWorkerStatefulSetCreateFailures(t *testing.T) {
 	tests := []struct {
 		name              string
@@ -915,11 +851,6 @@ func TestPodCtrlReconcilePodExclusivePlacement(t *testing.T) {
 			lws := podCtrlBasicLWS()
 			lws.Annotations = map[string]string{leaderworkerset.ExclusiveKeyAnnotationKey: topologyKey}
 			leader := podCtrlLeaderPod(lws, "test-lws-0")
-			// The leader pod template carries the effective topology key.
-			if leader.Annotations == nil {
-				leader.Annotations = map[string]string{}
-			}
-			leader.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey] = topologyKey
 			leader.Spec.NodeName = tc.nodeName
 			revision := podCtrlRevisionFor(t, scheme, lws, leader)
 

@@ -95,13 +95,12 @@ func TestSubRoleStatusPreservesHistoricalCapacity(t *testing.T) {
 					require.NoError(t, f.manager.client.Update(t.Context(), pod))
 				}
 			}
-			r := newTestReconciler(f.manager.client)
-			r.LWSManager = f.manager
+			r := &DisaggregatedSetReconciler{Client: f.manager.client, LWSManager: f.manager}
 			desired := map[string]int{"model": 1, "model/a": 1}
 			require.NoError(t, r.updateStatus(t.Context(), f.ds, []string{"model"}, f.lws.Name, desired, nil))
 			require.Equal(t, []disaggregatedsetv1.RoleStatus{
-				{Name: "model", DesiredReplicas: ptr.To[int32](1), MinAvailableReplicas: ptr.To[int32](0), Replicas: tc.parent, ReadyReplicas: tc.parent, AvailableReplicas: tc.parent, UpdatedReplicas: 1, SubRoleStatuses: []disaggregatedsetv1.SubRoleStatus{
-					{Name: "a", DesiredReplicas: ptr.To[int32](1), MinAvailableReplicas: ptr.To[int32](0), Replicas: tc.childCount, ReadyReplicas: tc.childCount, AvailableReplicas: tc.childCount, UpdatedReplicas: 1},
+				{Name: "model", DesiredReplicas: ptr.To[int32](1), Replicas: tc.parent, ReadyReplicas: tc.parent, UpdatedReplicas: 1, SubRoleStatuses: []disaggregatedsetv1.SubRoleStatus{
+					{Name: "a", DesiredReplicas: ptr.To[int32](1), Replicas: tc.childCount, ReadyReplicas: tc.childCount, UpdatedReplicas: 1},
 				}},
 			}, f.ds.Status.RoleStatuses)
 			require.Equal(t, tc.assigned, meta.IsStatusConditionTrue(f.ds.Status.Conditions, string(disaggregatedsetv1.DisaggregatedSetSubRolesAssigned)))
@@ -319,8 +318,7 @@ func TestSubRoleScalerAndStatusLifecycle(t *testing.T) {
 					return c.List(ctx, list, opts...)
 				},
 			})
-			rec := events.NewFakeRecorder(10)
-			m := NewScalerManager(c, rec)
+			m := NewScalerManager(c, events.NewFakeRecorder(10))
 			scalers, err := m.Reconcile(t.Context(), f.ds, func(key string) (int32, error) {
 				require.Equal(t, "model/a", key)
 				return 9, nil
@@ -339,15 +337,13 @@ func TestSubRoleScalerAndStatusLifecycle(t *testing.T) {
 			} else if failure == "set" {
 				require.NoError(t, c.Delete(t.Context(), f.ds))
 			}
-			r := newTestReconciler(c)
-			r.LWSManager, r.ScalerManager = f.manager, m
+			r := &DisaggregatedSetReconciler{Client: c, LWSManager: f.manager, ScalerManager: m}
 			err = r.updateStatus(t.Context(), f.ds, []string{"model"}, f.lws.Name, map[string]int{"model": 3, "model/a": 2, "model/b": 1, "model/empty": 0}, scalers)
 			require.Equal(t, failure != "", err != nil)
 			want := []disaggregatedsetv1.RoleStatus{
-				{Name: "model", DesiredReplicas: ptr.To[int32](3), MinAvailableReplicas: ptr.To[int32](1), Replicas: 3, ReadyReplicas: 3, AvailableReplicas: 3, UpdatedReplicas: 2, SubRoleStatuses: []disaggregatedsetv1.SubRoleStatus{
-					{Name: "b", DesiredReplicas: ptr.To[int32](1), MinAvailableReplicas: ptr.To[int32](0), Replicas: 1, ReadyReplicas: 1, AvailableReplicas: 1, UpdatedReplicas: 1},
-					{Name: "a", DesiredReplicas: ptr.To[int32](2), MinAvailableReplicas: ptr.To[int32](1), Replicas: 2, ReadyReplicas: 2, AvailableReplicas: 2, UpdatedReplicas: 1},
-					{Name: "empty", DesiredReplicas: ptr.To[int32](0), MinAvailableReplicas: ptr.To[int32](0)},
+				{Name: "model", DesiredReplicas: ptr.To[int32](3), Replicas: 3, ReadyReplicas: 3, UpdatedReplicas: 2, SubRoleStatuses: []disaggregatedsetv1.SubRoleStatus{
+					{Name: "b", DesiredReplicas: ptr.To[int32](1), Replicas: 1, ReadyReplicas: 1, UpdatedReplicas: 1},
+					{Name: "a", DesiredReplicas: ptr.To[int32](2), Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 1}, {Name: "empty", DesiredReplicas: ptr.To[int32](0)},
 				}},
 			}
 			wantScaler := int32(2)
@@ -393,16 +389,6 @@ func TestSubRoleScalerAndStatusLifecycle(t *testing.T) {
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(scaler), scaler))
 			require.False(t, scaler.DeletionTimestamp.IsZero())
 			require.EqualValues(t, 9, scaler.Spec.Replicas, "retired target must not be adopted or reseeded")
-			for len(rec.Events) > 0 {
-				<-rec.Events
-			}
-			scalers, err = m.Reconcile(t.Context(), f.ds, func(string) (int32, error) { return 3, nil })
-			require.NoError(t, err)
-			require.Empty(t, scalers)
-			for len(rec.Events) > 0 {
-				event := <-rec.Events
-				assert.NotContains(t, event, EventReasonScalerDeleted, "terminating scaler must not emit duplicate delete events")
-			}
 			scaler.Finalizers = nil
 			require.NoError(t, c.Update(t.Context(), scaler))
 			require.True(t, apierrorsIsNotFound(c.Get(t.Context(), client.ObjectKeyFromObject(scaler), scaler)))

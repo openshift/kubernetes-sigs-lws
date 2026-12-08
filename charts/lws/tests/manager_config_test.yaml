@@ -19,14 +19,6 @@ tests:
             internalCertManagement:
               enable: true
 
-  - it: keeps default leader election timing when the configuration is absent
-    set:
-      leaderElection: null
-    asserts:
-      - matchRegex:
-          path: data["controller_manager_config.yaml"]
-          pattern: "(?m)^leaderElection:\\n  leaderElect: true\\nwebhook:$"
-
   - it: listens for webhooks on the configured service port
     set:
       service:
@@ -49,26 +41,6 @@ tests:
       - matchRegex:
           path: data["controller_manager_config.yaml"]
           pattern: "(?m)^internalCertManagement:\\n  enable: false$"
-
-  - it: renders leader election timing when set
-    set:
-      leaderElection:
-        leaseDuration: 60s
-        renewDeadline: 30s
-        retryPeriod: 6s
-    asserts:
-      - matchRegex:
-          path: data["controller_manager_config.yaml"]
-          pattern: "(?m)^leaderElection:\\n  leaderElect: true\\n  leaseDuration: 60s\\n  renewDeadline: 30s\\n  retryPeriod: 6s\\nwebhook:$"
-
-  - it: ignores leader election keys other than timing
-    set:
-      leaderElection:
-        leaderElect: false
-    asserts:
-      - matchRegex:
-          path: data["controller_manager_config.yaml"]
-          pattern: "(?m)^leaderElection:\\n  leaderElect: true\\nwebhook:$"
 
   - it: renders feature gates when set
     set:

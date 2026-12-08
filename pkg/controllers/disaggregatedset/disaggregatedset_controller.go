@@ -30,23 +30,14 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	utilcache "k8s.io/apimachinery/pkg/util/cache"
 	"k8s.io/client-go/tools/events"
-	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/event"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 
 	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
-	"sigs.k8s.io/lws/pkg/computedomain"
-	"sigs.k8s.io/lws/pkg/features"
 	"sigs.k8s.io/lws/pkg/replicagroups"
 	disaggregatedsetutils "sigs.k8s.io/lws/pkg/utils/disaggregatedset"
 )
@@ -58,20 +49,6 @@ type DisaggregatedSetReconciler struct {
 	Record        events.EventRecorder
 	LWSManager    *LeaderWorkerSetManager
 	ScalerManager *ScalerManager
-	// Last unusable status-write version per object, bounded by size and age.
-	staleStatusVersions *utilcache.LRUExpireCache // client.ObjectKey -> statusVersion
-}
-
-// NewDisaggregatedSetReconciler initializes controller state before workers start.
-func NewDisaggregatedSetReconciler(c client.Client, scheme *runtime.Scheme, record events.EventRecorder) *DisaggregatedSetReconciler {
-	return &DisaggregatedSetReconciler{
-		Client:              c,
-		Scheme:              scheme,
-		Record:              record,
-		LWSManager:          NewLeaderWorkerSetManager(c),
-		ScalerManager:       NewScalerManager(c, record),
-		staleStatusVersions: utilcache.NewLRUExpireCache(maxStaleStatusVersions),
-	}
 }
 
 // +kubebuilder:rbac:groups=disaggregatedset.x-k8s.io,resources=disaggregatedsets,verbs=get;list;watch;create;update;patch;delete
@@ -89,20 +66,14 @@ func (r *DisaggregatedSetReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	log := logf.FromContext(ctx)
 
 	disaggregatedSet := &disaggregatedsetv1.DisaggregatedSet{}
-	err := r.Get(ctx, req.NamespacedName, disaggregatedSet)
-	if err != nil && !apierrors.IsNotFound(err) {
+	if err := r.Get(ctx, req.NamespacedName, disaggregatedSet); err != nil {
+		if apierrors.IsNotFound(err) {
+			if r.LWSManager.pending != nil {
+				r.LWSManager.pending.forget(req.NamespacedName)
+			}
+			return ctrl.Result{}, nil
+		}
 		return ctrl.Result{}, err
-	}
-	if err != nil || !disaggregatedSet.DeletionTimestamp.IsZero() {
-		r.staleStatusVersions.Remove(req.NamespacedName)
-		r.LWSManager.pruneSubRoleScaleWindows(req.NamespacedName, nil)
-		if r.LWSManager.pending != nil {
-			r.LWSManager.pending.forget(req.NamespacedName)
-		}
-		if err == nil {
-			return ctrl.Result{}, r.cleanupComputeDomains(ctx, disaggregatedSet, 0, "")
-		}
-		return ctrl.Result{}, nil
 	}
 
 	log.Info("Reconciling DisaggregatedSet", "name", disaggregatedSet.Name, "namespace", disaggregatedSet.Namespace)
@@ -117,7 +88,6 @@ func (r *DisaggregatedSetReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	r.LWSManager.pruneSubRoleScaleWindows(req.NamespacedName, allLWS)
 
 	// Step 1: Compute the target revision with the hash generation selected for
 	// this DisaggregatedSet. Existing, unversioned objects retain the legacy hash
@@ -196,18 +166,11 @@ func (r *DisaggregatedSetReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			result = earliestRequeue(result, sliceResult)
 		}
 	}
-	// Cleanup keeps every ComputeDomain that a child LWS or a current slice still
-	// needs, so it is safe to run when a slice failed to reconcile.
-	if err := r.cleanupComputeDomains(ctx, disaggregatedSet, sliceCount, revision); err != nil {
-		errs = append(errs, err)
-	}
 	reconcileErr := errors.Join(errs...)
 
 	// Observe status after workload writes, including slices that failed to
 	// reconcile. DisaggregatedSet and scaler counts come from the same aggregate.
-	if statusErr := r.updateStatus(ctx, disaggregatedSet, roleNames, revision, desiredReplicasByRole, scalers); errors.Is(statusErr, errStatusPending) || errors.Is(statusErr, errReplicaGroupsPending) {
-		result = earliestRequeue(result, ctrl.Result{RequeueAfter: time.Second})
-	} else if statusErr != nil {
+	if statusErr := r.updateStatus(ctx, disaggregatedSet, roleNames, revision, desiredReplicasByRole, scalers); statusErr != nil {
 		return ctrl.Result{}, errors.Join(reconcileErr, fmt.Errorf("failed to update status: %w", statusErr))
 	}
 
@@ -268,9 +231,9 @@ func (r *DisaggregatedSetReconciler) resolveRevision(
 	revisionHashVersion := disaggregatedSet.Annotations[disaggregatedsetv1.RevisionHashVersionAnnotationKey]
 	switch revisionHashVersion {
 	case disaggregatedsetv1.RevisionHashVersion:
-		return disaggregatedsetutils.ComputeDisaggregatedSetRevision(disaggregatedSet), false, nil
+		return disaggregatedsetutils.ComputeRevision(disaggregatedSet.Spec.Roles), false, nil
 	case "":
-		if len(existingLWS) > 0 && !computedomain.DisaggregatedSetUsesAutoComputeDomain(disaggregatedSet) {
+		if len(existingLWS) > 0 {
 			return disaggregatedsetutils.ComputeRevisionV1(disaggregatedSet.Spec.Roles), false, nil
 		}
 
@@ -428,18 +391,6 @@ func (r *DisaggregatedSetReconciler) reconcileSlice(
 		}
 	}
 
-	if features.Enabled(features.AutoComputeDomain) && computedomain.DisaggregatedSetNeedsSliceDomain(disaggregatedSet) {
-		hasChildren := newRevision != nil && len(newRevision.Roles) > 0
-		if err := computedomain.EnsureSliceComputeDomain(ctx, r.Client, disaggregatedSet, slice, revision, hasChildren); err != nil {
-			reason := EventReasonFailedCreate
-			if errors.Is(err, computedomain.ErrUnexpectedComputeDomainOwner) {
-				reason = EventReasonUnexpectedComputeDomainOwner
-			}
-			r.Record.Eventf(disaggregatedSet, nil, corev1.EventTypeWarning, reason, "Create", "%s", err.Error())
-			return ctrl.Result{}, err
-		}
-	}
-
 	// Keep the rolling-update path active while any old revision exists, even
 	// after its Spec reaches zero. The executor must observe that terminal state
 	// so it can wait for the target revision to become Ready before declaring
@@ -464,26 +415,12 @@ func (r *DisaggregatedSetReconciler) reconcileSlice(
 	return result, nil
 }
 
-// earliestRequeue keeps the soonest non-zero RequeueAfter across roles and slices.
+// earliestRequeue keeps the soonest non-zero RequeueAfter across slices.
 func earliestRequeue(a, b ctrl.Result) ctrl.Result {
 	if b.RequeueAfter > 0 && (a.RequeueAfter == 0 || b.RequeueAfter < a.RequeueAfter) {
 		return b
 	}
 	return a
-}
-
-func (r *DisaggregatedSetReconciler) cleanupComputeDomains(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, sliceCount int, revision string) error {
-	if !features.Enabled(features.AutoComputeDomain) {
-		return nil
-	}
-	remainingLWS, err := r.LWSManager.ListAll(ctx, ds, "")
-	if err != nil {
-		return fmt.Errorf("clean up ComputeDomains: %w", err)
-	}
-	if err := computedomain.CleanupDisaggregatedSetComputeDomains(ctx, r.Client, ds, remainingLWS, sliceCount, revision); err != nil {
-		return fmt.Errorf("clean up ComputeDomains: %w", err)
-	}
-	return nil
 }
 
 // cleanupRemovedSlices deletes LWS for slice indices at or above the desired
@@ -493,7 +430,7 @@ func (r *DisaggregatedSetReconciler) cleanupRemovedSlices(ctx context.Context, d
 
 	for _, lws := range lwsList {
 		sliceIdx, parseErr := strconv.Atoi(lws.Labels[disaggregatedsetv1.SliceLabelKey])
-		if parseErr != nil || sliceIdx < desiredSlices || !lws.DeletionTimestamp.IsZero() {
+		if parseErr != nil || sliceIdx < desiredSlices {
 			continue
 		}
 		log.Info("Deleting LWS for removed slice", "name", lws.Name, "slice", sliceIdx)
@@ -522,15 +459,6 @@ func desiredSubRoles(role *disaggregatedsetv1.DisaggregatedRoleSpec, desired map
 	return counts
 }
 
-func anyExternalScaler(subRoles []disaggregatedsetv1.DisaggregatedSubRoleSpec) bool {
-	for _, subRole := range subRoles {
-		if subRole.Scaling != nil && subRole.Scaling.Mode == disaggregatedsetv1.RoleScalingExternal {
-			return true
-		}
-	}
-	return false
-}
-
 func (r *DisaggregatedSetReconciler) reconcileCurrentRevision(ctx context.Context, disaggregatedSet *disaggregatedsetv1.DisaggregatedSet, slice int, revision string, current *disaggregatedsetutils.RevisionRoles, desiredReplicasByRole map[string]int) (ctrl.Result, error) {
 	roleConfigs := disaggregatedsetutils.GetRoleConfigs(disaggregatedSet)
 	result := ctrl.Result{}
@@ -542,20 +470,19 @@ func (r *DisaggregatedSetReconciler) reconcileCurrentRevision(ctx context.Contex
 		if current != nil {
 			existing = current.Roles[role]
 		}
-		roleResult, err := r.reconcileCurrentRevisionRole(ctx, disaggregatedSet, slice, existing, config, revision, desiredReplicasByRole)
-		if errors.Is(err, errReplicaGroupsPending) {
-			roleResult, err = ctrl.Result{RequeueAfter: time.Second}, nil
-		}
-		if err != nil {
+		if err := r.reconcileCurrentRevisionRole(ctx, disaggregatedSet, slice, existing, config, revision, desiredReplicasByRole); err != nil {
+			if errors.Is(err, errReplicaGroupsPending) {
+				result.RequeueAfter = time.Second
+				continue
+			}
 			return ctrl.Result{}, fmt.Errorf("failed to reconcile %s role: %w", role, err)
 		}
-		result = earliestRequeue(result, roleResult)
 	}
 
 	return result, nil
 }
 
-func (r *DisaggregatedSetReconciler) reconcileCurrentRevisionRole(ctx context.Context, disaggregatedSet *disaggregatedsetv1.DisaggregatedSet, slice int, existing *leaderworkersetv1.LeaderWorkerSet, config *disaggregatedsetv1.DisaggregatedRoleSpec, revision string, desiredReplicasByRole map[string]int) (ctrl.Result, error) {
+func (r *DisaggregatedSetReconciler) reconcileCurrentRevisionRole(ctx context.Context, disaggregatedSet *disaggregatedsetv1.DisaggregatedSet, slice int, existing *leaderworkersetv1.LeaderWorkerSet, config *disaggregatedsetv1.DisaggregatedRoleSpec, revision string, desiredReplicasByRole map[string]int) error {
 	log := logf.FromContext(ctx)
 
 	role := config.Name
@@ -565,29 +492,19 @@ func (r *DisaggregatedSetReconciler) reconcileCurrentRevisionRole(ctx context.Co
 	// conditionally scaled to the latest desired size.
 	if existing == nil {
 		if err := r.LWSManager.Create(ctx, disaggregatedSet, config, slice, revision, int(desiredReplicas), desiredSubRoles(config, desiredReplicasByRole)); err != nil {
-			return ctrl.Result{}, err
+			return err
 		}
 		if desiredReplicas > 0 {
-			return ctrl.Result{}, errReplicaGroupsPending
+			return errReplicaGroupsPending
 		}
-		return ctrl.Result{}, nil
+		return nil
 	}
 	counts := desiredSubRoles(config, desiredReplicasByRole)
-	var scaleDelay time.Duration
-	if len(config.SubRoles) > 1 && anyExternalScaler(config.SubRoles) {
-		scaleDelay = 2 * time.Second
-		if policy := disaggregatedSet.Spec.ScalingPolicy; policy != nil && policy.SubRoleScaleDelaySeconds != nil {
-			scaleDelay = time.Duration(*policy.SubRoleScaleDelaySeconds) * time.Second
-		}
-	}
 	// Outside rollout, membership, issued target and effective baseline all follow desired.
-	state, err := r.LWSManager.syncSubRoles(ctx, disaggregatedSet, existing, subRoleUpdate{membership: counts, target: counts, initial: counts, rolloutStrategy: &config.Spec.RolloutStrategy, scaleDelay: scaleDelay})
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if state != nil {
+	state, err := r.LWSManager.syncSubRoles(ctx, disaggregatedSet, existing, subRoleUpdate{membership: counts, target: counts, initial: counts, rolloutStrategy: &config.Spec.RolloutStrategy})
+	if err != nil || state != nil {
 		// A non-nil state means subrole reconciliation owns this LWS's scaling.
-		return ctrl.Result{RequeueAfter: state.requeueAfter}, nil
+		return err
 	}
 
 	// This revision remains the current target outside a revision transition, so
@@ -597,7 +514,7 @@ func (r *DisaggregatedSetReconciler) reconcileCurrentRevisionRole(ctx context.Co
 	initialReplicas, hasInitialReplicas := disaggregatedsetutils.GetInitialReplicas(existing)
 	if !hasInitialReplicas || initialReplicas != desiredReplicas {
 		if err := r.LWSManager.UpdateInitialReplicas(ctx, disaggregatedSet, existing, int(desiredReplicas)); err != nil {
-			return ctrl.Result{}, fmt.Errorf("failed to update initial replicas on LWS %s: %w", existing.Name, err)
+			return fmt.Errorf("failed to update initial replicas on LWS %s: %w", existing.Name, err)
 		}
 	}
 
@@ -609,10 +526,10 @@ func (r *DisaggregatedSetReconciler) reconcileCurrentRevisionRole(ctx context.Co
 		log.Info("Scaling LWS", "role", role, "name", existing.Name, "from", existingReplicas, "to", desiredReplicas)
 	}
 	if err := r.LWSManager.scale(ctx, disaggregatedSet, existing, int(desiredReplicas), &config.Spec.RolloutStrategy); err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to sync replicas and rollout strategy on LWS %s: %w", existing.Name, err)
+		return fmt.Errorf("failed to sync replicas and rollout strategy on LWS %s: %w", existing.Name, err)
 	}
 
-	return ctrl.Result{}, nil
+	return nil
 }
 
 // syncGroupReplacementPolicies pushes each role's groupReplacementPolicy onto
@@ -716,9 +633,6 @@ func disaggregatedSetRequest(lws *leaderworkersetv1.LeaderWorkerSet) (ctrl.Reque
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *DisaggregatedSetReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	if r.staleStatusVersions == nil {
-		r.staleStatusVersions = utilcache.NewLRUExpireCache(maxStaleStatusVersions)
-	}
 	if r.LWSManager == nil {
 		r.LWSManager = NewLeaderWorkerSetManager(mgr.GetClient())
 	}
@@ -738,25 +652,10 @@ func (r *DisaggregatedSetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	// LWS changes arrive through the observer, after its own cache is updated.
 	// A second Owns watch would wake us against a potentially older observation.
-	ctrlBuilder := ctrl.NewControllerManagedBy(mgr).
+	return ctrl.NewControllerManagedBy(mgr).
 		For(&disaggregatedsetv1.DisaggregatedSet{}).
 		Owns(&disaggregatedsetv1.DisaggregatedSetRoleScaler{}).
 		WatchesRawSource(observer.Source(disaggregatedSetRequest)).
-		Named("disaggregatedset")
-	if features.Enabled(features.AutoComputeDomain) {
-		ctrlBuilder = ctrlBuilder.
-			// Recreate a deleted slice ComputeDomain. Status writes by the NVIDIA
-			// controller do not change the generation and are filtered out. Slice
-			// ComputeDomains carry no owner reference (see
-			// computedomain.OwnerUIDLabelKey), so map them by label.
-			Watches(&computedomain.ComputeDomain{},
-				handler.EnqueueRequestsFromMapFunc(computedomain.MapComputeDomainToOwner(disaggregatedsetv1.SetNameLabelKey)),
-				builder.WithPredicates(predicate.GenerationChangedPredicate{})).
-			Watches(&corev1.Pod{}, handler.Funcs{
-				DeleteFunc: func(ctx context.Context, e event.TypedDeleteEvent[client.Object], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-					computedomain.EnqueueOwnerForDeletedPod(ctx, r.Client, disaggregatedsetv1.SetNameLabelKey, e.Object, q)
-				},
-			})
-	}
-	return ctrlBuilder.Complete(r)
+		Named("disaggregatedset").
+		Complete(r)
 }

@@ -10,7 +10,17 @@ A **Slice** in DisaggregatedSet (introduced in [KEP-846](https://github.com/kube
 
 Configured via the top-level `spec.slices` field, slices allow you to scale and duplicate an entire disaggregated inference architecture as a single declarative unit.
 
-{{< ds-explorer kind="slices" >}}
+```
+DisaggregatedSet "my-inference" (spec.slices = 2)
+│
+├── Slice 0 (e.g., Rack A / Domain 0)
+│   ├── Role "prefill" → LeaderWorkerSet "my-inference-0-<rev>-prefill"
+│   └── Role "decode"  → LeaderWorkerSet "my-inference-0-<rev>-decode"
+│
+└── Slice 1 (e.g., Rack B / Domain 1)
+    ├── Role "prefill" → LeaderWorkerSet "my-inference-1-<rev>-prefill"
+    └── Role "decode"  → LeaderWorkerSet "my-inference-1-<rev>-decode"
+```
 
 ---
 
@@ -24,7 +34,6 @@ Running multiple identical copies of a multi-role serving setup previously requi
 ### 2. Accelerator Domain Confinement & Fault Isolation
 Disaggregated inference architectures (such as vLLM or SGLang with KV-cache transfer) benefit when prefill and decode pods communicating with each other are confined to the same physical domain (e.g., an NVLink rack or high-bandwidth switch).
 - Each slice provides a stable unit of identity that can be pinned or spread across physical topology domains.
-- On NVIDIA Multi-Node NVLink (MNNVL) systems, LWS can also automatically provision and inject a shared per-slice DRA `ComputeDomain` across enrolled roles; see [Automatic ComputeDomain Management](../../accelerators/auto-compute-domain/).
 - A failure or network disruption in one domain affects only that slice, while other slices continue serving traffic uninterrupted.
 
 ### 3. Independent Rolling Updates per Slice

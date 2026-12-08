@@ -11,6 +11,10 @@ serviceMonitor:
   #   extraLabels:
   #     release: my-prometheus-sm-selector
 enableCertManager: false
+# enableDisaggregatedSet installs the DisaggregatedSet editor/viewer/admin
+# ClusterRoles and the validating webhook. The CRD (under crds/), the
+# bundled controller, and its manager RBAC are always installed.
+enableDisaggregatedSet: false
 # replicaCount above 1 runs standby managers: leader election keeps a single
 # active reconciler, while every replica serves the webhooks.
 replicaCount: 1
@@ -39,14 +43,10 @@ image:
     repository: registry.k8s.io/lws/lws
     # tag, if defined will use the given image tag, else Chart.AppVersion will be used
     tag: main
-    # digest, if defined (e.g. sha256:...), pins the image by digest and the tag is ignored
-    digest: ""
     pullPolicy: Always
 podAnnotations: {}
 podSecurityContext:
   runAsNonRoot: true
-  seccompProfile:
-    type: RuntimeDefault
   # fsGroup: 2000
 securityContext:
   allowPrivilegeEscalation: false
@@ -83,18 +83,5 @@ affinity: {}
 # gangSchedulingManagement:
 #   schedulerProvider: volcano
 gangSchedulingManagement: {}
-# computeDomainManagement configures RBAC permissions for managing NVIDIA DRA
-# ComputeDomain resources (computedomains.resource.nvidia.com) when using the
-# AutoComputeDomain feature gate.
-computeDomainManagement:
-  enabled: false
-# Alpha LWS feature gates. WorkloadAwareScheduling and AutoComputeDomain are disabled by default.
+# Alpha LWS feature gates. WorkloadAwareScheduling is disabled by default.
 featureGates: {}
-# leaderElection overrides the manager's lease timing. Empty keeps the
-# controller defaults (15s lease, 10s renew deadline, 2s retry period).
-# For example:
-# leaderElection:
-#   leaseDuration: 60s
-#   renewDeadline: 30s
-#   retryPeriod: 6s
-leaderElection: {}
