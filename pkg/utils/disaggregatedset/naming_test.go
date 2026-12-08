@@ -177,42 +177,6 @@ func TestComputeRevisionV1Compatibility(t *testing.T) {
 	assert.Equal(t, "c51abc75", ComputeRevisionV1(roles))
 }
 
-func TestComputeRevisionV1PlacementPolicy(t *testing.T) {
-	roles := func(policy *leaderworkersetv1.PlacementPolicy) []disaggregatedsetv1.DisaggregatedRoleSpec {
-		prefill := roleSpec(testUtilsRolePrefill, "image:v1")
-		prefill.Spec.PlacementPolicy = policy
-		return []disaggregatedsetv1.DisaggregatedRoleSpec{prefill, roleSpec(testUtilsRoleDecode, "image:v1")}
-	}
-	exclusive := func(topology string) *leaderworkersetv1.PlacementPolicy {
-		return &leaderworkersetv1.PlacementPolicy{Type: leaderworkersetv1.PlacementExclusiveTopology, Topology: topology}
-	}
-
-	// A role without exclusive placement keeps the pinned hash, so upgrading
-	// the controller replaces no LWS of an unversioned DisaggregatedSet.
-	for name, policy := range map[string]*leaderworkersetv1.PlacementPolicy{
-		"absent":        nil,
-		"type None":     {Type: leaderworkersetv1.PlacementNone},
-		"subgroup None": {Type: leaderworkersetv1.PlacementNone, SubGroup: &leaderworkersetv1.SubGroupPlacementPolicy{Type: leaderworkersetv1.PlacementNone}},
-	} {
-		assert.Equal(t, "c51abc75", ComputeRevisionV1(roles(policy)), name)
-	}
-
-	// Setting, changing and clearing the placement each change the revision,
-	// so they roll out.
-	rack := ComputeRevisionV1(roles(exclusive("rack")))
-	assert.NotEqual(t, "c51abc75", rack)
-	assert.NotEqual(t, rack, ComputeRevisionV1(roles(exclusive("zone"))))
-	subGroupRack := ComputeRevisionV1(roles(&leaderworkersetv1.PlacementPolicy{Type: leaderworkersetv1.PlacementNone,
-		SubGroup: &leaderworkersetv1.SubGroupPlacementPolicy{Type: leaderworkersetv1.PlacementExclusiveTopology, Topology: "rack"}}))
-	assert.NotEqual(t, "c51abc75", subGroupRack)
-	assert.NotEqual(t, rack, subGroupRack)
-
-	// Levels that are not exclusive do not affect the revision.
-	withNoneSubGroup := exclusive("rack")
-	withNoneSubGroup.SubGroup = &leaderworkersetv1.SubGroupPlacementPolicy{Type: leaderworkersetv1.PlacementNone}
-	assert.Equal(t, rack, ComputeRevisionV1(roles(withNoneSubGroup)))
-}
-
 func TestGetRoleConfigs(t *testing.T) {
 	disaggregatedSet := &disaggregatedsetv1.DisaggregatedSet{
 		Spec: disaggregatedsetv1.DisaggregatedSetSpec{
@@ -246,38 +210,4 @@ func TestGetRoleNames(t *testing.T) {
 	// Order follows the spec so callers can rely on a deterministic rollout order.
 	assert.Equal(t, []string{testUtilsRolePrefill, testUtilsRoleDecode}, GetRoleNames(disaggregatedSet))
 	assert.Empty(t, GetRoleNames(&disaggregatedsetv1.DisaggregatedSet{}))
-}
-
-func TestComputeDisaggregatedSetRevisionAutoComputeDomain(t *testing.T) {
-	base := &disaggregatedsetv1.DisaggregatedSet{
-		Spec: disaggregatedsetv1.DisaggregatedSetSpec{
-			Roles: []disaggregatedsetv1.DisaggregatedRoleSpec{
-				roleSpec(testUtilsRolePrefill, "image:v1"),
-				roleSpec(testUtilsRoleDecode, "image:v1"),
-			},
-		},
-	}
-	baseRev := ComputeRevision(base.Spec.Roles)
-	assert.Equal(t, baseRev, ComputeDisaggregatedSetRevision(base))
-
-	disabled := base.DeepCopy()
-	disabled.Annotations = map[string]string{
-		disaggregatedsetv1.AutoComputeDomainAnnotationKey: leaderworkersetv1.AutoComputeDomainDisabled,
-	}
-	assert.Equal(t, baseRev, ComputeDisaggregatedSetRevision(disabled), "disabled slice auto-compute-domain must preserve base revision hash")
-
-	enabled := base.DeepCopy()
-	enabled.Annotations = map[string]string{
-		disaggregatedsetv1.AutoComputeDomainAnnotationKey: leaderworkersetv1.AutoComputeDomainEnabled,
-	}
-	enabledRev := ComputeDisaggregatedSetRevision(enabled)
-	assert.NotEqual(t, baseRev, enabledRev, "enabling slice auto-compute-domain must produce a new revision")
-
-	roleOptOut := enabled.DeepCopy()
-	roleOptOut.Spec.Roles[0].Annotations = map[string]string{
-		disaggregatedsetv1.AutoComputeDomainAnnotationKey: leaderworkersetv1.AutoComputeDomainDisabled,
-	}
-	optOutRev := ComputeDisaggregatedSetRevision(roleOptOut)
-	assert.NotEqual(t, enabledRev, optOutRev, "opting out a role must produce a new revision")
-	assert.Nil(t, enabled.Spec.Roles[0].Annotations, "ComputeDisaggregatedSetRevision must not mutate caller roles")
 }

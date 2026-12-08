@@ -103,19 +103,17 @@ var _ = Describe("Ordinal subroles", func() {
 				for _, count := range members {
 					g.Expect(count).To(Equal(2))
 				}
-				output, err = kubectl.Get("disaggregatedset/" + name).Namespace("default").Output("json").RunQuiet()
+				output, err = kubectl.Get("disaggregatedset/" + name).Output("json").RunQuiet()
 				g.Expect(err).NotTo(HaveOccurred())
 				var live disaggv1.DisaggregatedSet
 				g.Expect(json.Unmarshal([]byte(output), &live)).To(Succeed())
 				g.Expect(meta.IsStatusConditionTrue(live.Status.Conditions, string(disaggv1.DisaggregatedSetSubRolesAssigned))).To(BeTrue())
-				g.Expect(meta.IsStatusConditionTrue(live.Status.Conditions, string(disaggv1.DisaggregatedSetMinimumReplicasAvailable))).To(BeTrue())
 				g.Expect(live.Status.RoleStatuses).To(HaveLen(2))
 				for _, parent := range live.Status.RoleStatuses {
 					g.Expect(parent.SubRoleStatuses).To(HaveLen(2))
 					for _, child := range parent.SubRoleStatuses {
 						count := int32(want[parent.Name+"/"+child.Name])
-						floor := max(0, count-1) // maxUnavailable: 1
-						g.Expect(child).To(Equal(disaggv1.SubRoleStatus{Name: child.Name, DesiredReplicas: ptr.To(count), MinAvailableReplicas: ptr.To(floor), Replicas: count, ReadyReplicas: count, AvailableReplicas: count, UpdatedReplicas: count}))
+						g.Expect(child).To(Equal(disaggv1.SubRoleStatus{Name: child.Name, DesiredReplicas: ptr.To(count), Replicas: count, ReadyReplicas: count, UpdatedReplicas: count}))
 					}
 				}
 			}, 3*time.Minute, time.Second).Should(Succeed())

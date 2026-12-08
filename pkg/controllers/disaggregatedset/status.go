@@ -20,17 +20,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
-	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
@@ -41,106 +36,52 @@ import (
 // updateStatus publishes cached counts and conditions.
 // Scalers use the same counts as the DisaggregatedSet's nested role status.
 func (r *DisaggregatedSetReconciler) updateStatus(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, roleNames []string, revision string, desiredReplicasByRole map[string]int, scalers map[string]*disaggregatedsetv1.DisaggregatedSetRoleScaler) error {
-	roleStatuses, assigned, err := r.LWSManager.collectRoleStatuses(ctx, ds, roleNames, revision, desiredReplicasByRole)
+	roleStatuses, assigned, err := r.LWSManager.collectRoleStatuses(ctx, ds, roleNames, revision)
 	if err != nil {
 		return err
 	}
 	// Availability is judged against the published targets, so set them first.
-	sliceCount := disaggregatedsetutils.GetSlices(ds)
-	setDesiredReplicas(roleStatuses, desiredReplicasByRole, sliceCount)
-	setMinAvailableReplicas(ds, roleStatuses, desiredReplicasByRole, sliceCount)
+	setDesiredReplicas(roleStatuses, desiredReplicasByRole, disaggregatedsetutils.GetSlices(ds))
 	observedReplicas, available := summarizeRoleStatuses(roleStatuses)
 
 	changed := setRoleStatuses(ds, roleStatuses)
 	changed = setSubRolesAssignedCondition(ds, assigned) || changed
 	unresolvedRoles := unresolvedReplicaTargetRoles(roleNames, desiredReplicasByRole)
 	changed = setDisaggregatedSetCondition(ds, disaggregatedSetCondition(ds, available && assigned, unresolvedRoles)) || changed
-	changed = setDisaggregatedSetCondition(ds, minimumReplicasAvailableCondition(ds, roleStatuses)) || changed
 	if ds.Status.ObservedGeneration != ds.Generation {
 		ds.Status.ObservedGeneration = ds.Generation
 		changed = true
 	}
 
 	// A failure of one status writer must not suppress the other.
-	var scalerErr error
+	var statusErr error
 	if len(scalers) > 0 {
-		scalerErr = r.ScalerManager.WriteStatus(ctx, ds, scalers, observedReplicas)
+		statusErr = r.ScalerManager.WriteStatus(ctx, ds, scalers, observedReplicas)
 	}
-	err = r.publishStatus(ctx, ds, changed)
-	if errors.Is(err, errStatusPending) && scalerErr != nil {
-		// A normal status retry must not hide a scaler failure.
-		return scalerErr
-	}
-	return errors.Join(scalerErr, err)
-}
-
-var errStatusPending = errors.New("waiting for the DisaggregatedSet informer to observe a newer version")
-
-const (
-	statusVersionTTL       = time.Minute
-	maxStaleStatusVersions = 4096 // Limits retry suppression, not supported DisaggregatedSets.
-)
-
-type statusVersion struct {
-	uid             types.UID
-	resourceVersion string
-}
-
-// publishStatus avoids repeating writes against a version known to be stale.
-// Child events may enqueue us before the parent informer observes our last write.
-// Keep optimistic concurrency: another writer can still win after our cache advances.
-func (r *DisaggregatedSetReconciler) publishStatus(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, changed bool) error {
-	key := client.ObjectKeyFromObject(ds)
-	version := statusVersion{uid: ds.UID, resourceVersion: ds.ResourceVersion}
-	versions := r.staleStatusVersions
-	if stale, ok := versions.Get(key); ok {
-		if stale == version {
-			return errStatusPending
+	if changed {
+		if err := r.Status().Update(ctx, ds); err != nil {
+			statusErr = errors.Join(statusErr, fmt.Errorf("failed to update DisaggregatedSet status: %w", err))
 		}
-		// Watch events may skip versions; do not wait for the exact write response.
-		versions.Remove(key)
 	}
-	if !changed {
-		return nil
-	}
-	err := r.Status().Update(ctx, ds)
-	if apierrors.IsConflict(err) {
-		versions.Add(key, version, statusVersionTTL)
-		return errStatusPending
-	}
-	if err != nil {
-		return fmt.Errorf("failed to update DisaggregatedSet status: %w", err)
-	}
-	if ds.ResourceVersion != version.resourceVersion {
-		versions.Add(key, version, statusVersionTTL)
-	}
-	return nil
+	return statusErr
 }
 
 // collectRoleStatuses aggregates all slices and revisions. Only current roles
 // and children are published, in spec order; removed children still count toward
 // their parent's total while their old groups drain.
-func (m *LeaderWorkerSetManager) collectRoleStatuses(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, roleNames []string, revision string, desiredReplicasByRole map[string]int) ([]disaggregatedsetv1.RoleStatus, bool, error) {
-	all, err := m.ListAll(ctx, ds, "")
-	if err != nil {
-		return nil, false, fmt.Errorf("failed to list LWS for status: %w", err)
-	}
-	byRole := make(map[string][]*leaderworkersetv1.LeaderWorkerSet)
-	for _, lws := range all {
-		role := lws.Labels[disaggregatedsetv1.RoleLabelKey]
-		byRole[role] = append(byRole[role], lws)
-	}
+func (m *LeaderWorkerSetManager) collectRoleStatuses(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, roleNames []string, revision string) ([]disaggregatedsetv1.RoleStatus, bool, error) {
 	statuses := make([]disaggregatedsetv1.RoleStatus, 0, len(roleNames))
 	configs := disaggregatedsetutils.GetRoleConfigs(ds)
-	capacity := servingCapacity{}
 	allAssigned := true
 	for _, role := range roleNames {
-		workloads := byRole[role]
-		delete(byRole, role)
+		workloads, err := m.ListAll(ctx, ds, role)
+		if err != nil {
+			return nil, false, fmt.Errorf("failed to list LWS for role %s status: %w", role, err)
+		}
 		status := disaggregatedsetv1.RoleStatus{Name: role}
 		if config := configs[role]; config != nil && len(config.SubRoles) > 0 {
 			var assigned bool
-			status, assigned, err = m.subRoleStatus(ctx, config, workloads, revision, capacity)
+			status, assigned, err = m.subRoleStatus(ctx, config, workloads, revision)
 			if err != nil {
 				return nil, false, err
 			}
@@ -152,155 +93,11 @@ func (m *LeaderWorkerSetManager) collectRoleStatuses(ctx context.Context, ds *di
 				if lws.Labels[disaggregatedsetv1.RevisionLabelKey] == revision {
 					status.UpdatedReplicas += lws.Status.UpdatedReplicas
 				}
-				if err := m.observeServingLayout(ctx, capacity, lws, role, revision); err != nil {
-					return nil, false, err
-				}
 			}
 		}
 		statuses = append(statuses, status)
 	}
-	// Removed roles publish no status, but an old revision cannot serve
-	// without them.
-	for role, workloads := range byRole {
-		for _, lws := range workloads {
-			if err := m.observeServingLayout(ctx, capacity, lws, role, revision); err != nil {
-				return nil, false, err
-			}
-		}
-	}
-	capacity.requireTargets(ds, revision, desiredReplicasByRole)
-	capacity.setAvailableReplicas(statuses)
 	return statuses, allAssigned, nil
-}
-
-// observeServingLayout counts a workload that the current spec does not partition.
-// The children of an old partitioned workload stay separately required while it
-// drains. A workload of the current revision counts as one role, since dropping
-// sub-roles updates it in place, and so does one without a valid issued layout: as
-// in subRoleStatus, an invalid record does not withhold every other publication.
-func (m *LeaderWorkerSetManager) observeServingLayout(ctx context.Context, capacity servingCapacity, lws *leaderworkersetv1.LeaderWorkerSet, role, revision string) error {
-	membership, _ := subRoleCounts(lws, subRoleReplicasAnnotation)
-	if lws.Labels[disaggregatedsetv1.RevisionLabelKey] == revision || membership == nil {
-		capacity.observeWorkload(lws, role)
-		return nil
-	}
-	initial, _ := subRoleCounts(lws, disaggregatedsetv1.InitialSubRoleReplicasAnnotationKey)
-	s, err := replicagroups.Observe(ctx, m.reader, lws)
-	if err != nil {
-		return err
-	}
-	if s == nil {
-		return errReplicaGroupsPending
-	}
-	serving := capacity.revision(s.LWS)
-	serving.requireSubRoles(role, membership, initial)
-	for _, group := range activeSubRoleGroups(s) {
-		name, coherent := groupSubRole(group)
-		if _, known := membership[name]; known && coherent {
-			serving.observe(childRoleKey(role, name), groupReadyReplicas(group), false)
-		}
-	}
-	return nil
-}
-
-// servingCapacity tallies Ready groups by slice and revision. As in the rollout
-// planner, a revision serves only while every role it requires has a Ready
-// group, so a Ready Prefill does not count without a Ready Decode alongside it.
-type servingCapacity map[servingRevisionKey]*servingRevision
-
-type servingRevisionKey struct{ slice, revision string }
-
-type servingRevision struct {
-	ready    map[string]int32 // Keyed by parent or parent/child.
-	required map[string]bool
-}
-
-func (capacity servingCapacity) revision(lws *leaderworkersetv1.LeaderWorkerSet) *servingRevision {
-	return capacity.revisionAt(servingRevisionKey{lws.Labels[disaggregatedsetv1.SliceLabelKey], lws.Labels[disaggregatedsetv1.RevisionLabelKey]})
-}
-
-func (capacity servingCapacity) revisionAt(key servingRevisionKey) *servingRevision {
-	revision := capacity[key]
-	if revision == nil {
-		revision = &servingRevision{ready: map[string]int32{}, required: map[string]bool{}}
-		capacity[key] = revision
-	}
-	return revision
-}
-
-func (revision *servingRevision) observe(role string, ready int32, required bool) {
-	revision.ready[role] += ready
-	revision.required[role] = revision.required[role] || required
-}
-
-// requireSubRoles makes each child a separate required role, as it is for the planner.
-func (revision *servingRevision) requireSubRoles(role string, layouts ...map[string]int) {
-	for _, counts := range layouts {
-		for child, count := range counts {
-			revision.observe(childRoleKey(role, child), 0, count > 0)
-		}
-	}
-}
-
-// requireTargets makes the current revision require every role with a positive
-// target in each slice, so a role whose workload is missing still stops its peers
-// from counting as available.
-func (capacity servingCapacity) requireTargets(ds *disaggregatedsetv1.DisaggregatedSet, revision string, desiredReplicasByRole map[string]int) {
-	for slice := range disaggregatedsetutils.GetSlices(ds) {
-		current := capacity.revisionAt(servingRevisionKey{strconv.Itoa(int(slice)), revision})
-		for _, leaf := range rolloutRoleNames(ds) {
-			current.observe(leaf, 0, desiredReplicasByRole[leaf] > 0)
-		}
-	}
-}
-
-// observeWorkload counts an unpartitioned workload. Like the planner, a role is
-// required by its revision while its intended replica count is positive.
-func (capacity servingCapacity) observeWorkload(lws *leaderworkersetv1.LeaderWorkerSet, role string) {
-	capacity.revision(lws).observe(role, lws.Status.ReadyReplicas, intendedReplicas(lws) > 0)
-}
-
-func intendedReplicas(lws *leaderworkersetv1.LeaderWorkerSet) int32 {
-	initial, _ := disaggregatedsetutils.GetInitialReplicas(lws)
-	return max(getLWSReplicas(lws), initial)
-}
-
-func (revision *servingRevision) serves() bool {
-	requiresRole := false
-	for role, required := range revision.required {
-		if required && revision.ready[role] == 0 {
-			return false
-		}
-		requiresRole = requiresRole || required
-	}
-	return requiresRole
-}
-
-// setAvailableReplicas totals serving capacity across slices and revisions. A
-// parent includes groups of children removed from its spec, like its other counts.
-func (capacity servingCapacity) setAvailableReplicas(statuses []disaggregatedsetv1.RoleStatus) {
-	available := make(map[string]int32)
-	for _, revision := range capacity {
-		if !revision.serves() {
-			continue
-		}
-		for key, ready := range revision.ready {
-			parent, _ := roleParts(key)
-			available[parent] += ready
-			if key != parent {
-				available[key] += ready
-			}
-		}
-	}
-	for i := range statuses {
-		parent := &statuses[i]
-		// Recorded child groups and a workload's own count can briefly disagree.
-		parent.AvailableReplicas = min(available[parent.Name], parent.ReadyReplicas)
-		for j := range parent.SubRoleStatuses {
-			child := &parent.SubRoleStatuses[j]
-			child.AvailableReplicas = available[childRoleKey(parent.Name, child.Name)]
-		}
-	}
 }
 
 // setDesiredReplicas publishes the target of every parent and child, totalled
@@ -322,98 +119,6 @@ func setDesiredReplicas(statuses []disaggregatedsetv1.RoleStatus, desiredReplica
 			child.DesiredReplicas = desired(childRoleKey(parent.Name, child.Name))
 		}
 	}
-}
-
-// setMinAvailableReplicas publishes the planner's availability floor for every
-// current parent and child, totalled across slices. Budgets are resolved per
-// slice against the latest target, exactly as the rollout planner resolves them.
-// Removed roles have no published status, so their historical floors are omitted.
-func setMinAvailableReplicas(ds *disaggregatedsetv1.DisaggregatedSet, statuses []disaggregatedsetv1.RoleStatus, desiredReplicasByRole map[string]int, sliceCount int32) {
-	leaves := rolloutRoleNames(ds)
-	config := extractRollingUpdateConfig(ds, leaves, desiredReplicasByRole)
-	floors := make(map[string]int32, len(leaves))
-	for i, leaf := range leaves {
-		if desired, known := desiredReplicasByRole[leaf]; known {
-			floors[leaf] = int32(max(0, desired-config[i].MaxUnavailable)) * sliceCount
-		}
-	}
-	floor := func(key string) *int32 {
-		if value, known := floors[key]; known {
-			return ptr.To(value)
-		}
-		return nil
-	}
-	for i := range statuses {
-		parent := &statuses[i]
-		if len(parent.SubRoleStatuses) == 0 {
-			parent.MinAvailableReplicas = floor(parent.Name)
-			continue
-		}
-		total := ptr.To[int32](0)
-		for j := range parent.SubRoleStatuses {
-			child := &parent.SubRoleStatuses[j]
-			child.MinAvailableReplicas = floor(childRoleKey(parent.Name, child.Name))
-			if child.MinAvailableReplicas == nil {
-				total = nil
-			} else if total != nil {
-				*total += *child.MinAvailableReplicas
-			}
-		}
-		parent.MinAvailableReplicas = total
-	}
-}
-
-// minimumReplicasAvailableCondition reports whether every parent and child is
-// serving at least its floor. Unlike Available, a scale-up or a rollout that
-// stays within maxUnavailable leaves it True.
-func minimumReplicasAvailableCondition(ds *disaggregatedsetv1.DisaggregatedSet, statuses []disaggregatedsetv1.RoleStatus) metav1.Condition {
-	var unknown, below []string
-	check := func(name string, floor *int32, available int32) {
-		if floor == nil {
-			unknown = append(unknown, name)
-		} else if available < *floor {
-			below = append(below, fmt.Sprintf("%s (%d/%d)", name, available, *floor))
-		}
-	}
-	for _, parent := range statuses {
-		check(parent.Name, parent.MinAvailableReplicas, parent.AvailableReplicas)
-		for _, child := range parent.SubRoleStatuses {
-			check(childRoleKey(parent.Name, child.Name), child.MinAvailableReplicas, child.AvailableReplicas)
-		}
-	}
-	condition := metav1.Condition{
-		Type:               string(disaggregatedsetv1.DisaggregatedSetMinimumReplicasAvailable),
-		Status:             metav1.ConditionTrue,
-		ObservedGeneration: ds.Generation,
-		Reason:             "MinimumReplicasAvailable",
-		Message:            "Every role has at least its minimum available replicas",
-	}
-	// A known failure outranks an unknown floor, which could only add to it.
-	switch {
-	case len(below) > 0:
-		condition.Status = metav1.ConditionFalse
-		condition.Reason = "MinimumReplicasUnavailable"
-		condition.Message = fmt.Sprintf("Roles below their minimum available replicas (available/minimum): %s", listRoles(below))
-		if len(unknown) > 0 {
-			condition.Message += fmt.Sprintf("; minimum available replicas are unknown for roles: %s", listRoles(unknown))
-		}
-	case len(unknown) > 0:
-		condition.Status = metav1.ConditionUnknown
-		condition.Reason = "ReplicaTargetsUnresolved"
-		condition.Message = fmt.Sprintf("Minimum available replicas are unknown for roles: %s", listRoles(unknown))
-	}
-	return condition
-}
-
-// maxConditionRoles bounds a role list so that a condition message stays within
-// the API's length limit, which would otherwise reject the whole status update.
-const maxConditionRoles = 10
-
-func listRoles(names []string) string {
-	if len(names) <= maxConditionRoles {
-		return strings.Join(names, ", ")
-	}
-	return fmt.Sprintf("%s and %d more", strings.Join(names[:maxConditionRoles], ", "), len(names)-maxConditionRoles)
 }
 
 // summarizeRoleStatuses projects public nested status into scaler keys and
@@ -459,7 +164,7 @@ func setSubRolesAssignedCondition(ds *disaggregatedsetv1.DisaggregatedSet, assig
 
 // subRoleStatus counts coherent groups in the parent, including historical
 // layouts. Current child entries are the matching subset of that aggregate.
-func (m *LeaderWorkerSetManager) subRoleStatus(ctx context.Context, role *disaggregatedsetv1.DisaggregatedRoleSpec, workloads []*leaderworkersetv1.LeaderWorkerSet, revision string, capacity servingCapacity) (disaggregatedsetv1.RoleStatus, bool, error) {
+func (m *LeaderWorkerSetManager) subRoleStatus(ctx context.Context, role *disaggregatedsetv1.DisaggregatedRoleSpec, workloads []*leaderworkersetv1.LeaderWorkerSet, revision string) (disaggregatedsetv1.RoleStatus, bool, error) {
 	status := disaggregatedsetv1.RoleStatus{Name: role.Name, SubRoleStatuses: make([]disaggregatedsetv1.SubRoleStatus, len(role.SubRoles))}
 	index := map[string]int{}
 	for i, child := range role.SubRoles {
@@ -481,18 +186,6 @@ func (m *LeaderWorkerSetManager) subRoleStatus(ctx context.Context, role *disagg
 			return status, false, err
 		}
 		current := s.LWS.Labels[disaggregatedsetv1.RevisionLabelKey] == revision
-		serving := capacity.revision(s.LWS)
-		// The current revision is required by its targets: sub-roles change in place,
-		// so its recorded layout can name children that the spec no longer has.
-		if !current {
-			// The executor reports an invalid frozen baseline; status falls back to
-			// the issued counts rather than withholding every other publication.
-			initial, _ := subRoleCounts(s.LWS, disaggregatedsetv1.InitialSubRoleReplicasAnnotationKey)
-			serving.requireSubRoles(role.Name, membership, initial)
-			if membership == nil && initial == nil {
-				serving.observe(role.Name, 0, intendedReplicas(s.LWS) > 0)
-			}
-		}
 		for _, group := range activeSubRoleGroups(s) {
 			name, coherent := groupSubRole(group)
 			i, known := index[name]
@@ -505,14 +198,16 @@ func (m *LeaderWorkerSetManager) subRoleStatus(ctx context.Context, role *disagg
 				assigned = false
 				continue
 			}
-			ready, updated := groupReadyReplicas(group), int32(0)
+			var ready, updated int32
+			if group.Ready && !group.Terminating {
+				ready = 1
+			}
 			if current {
 				updated = 1
 			}
 			status.Replicas++
 			status.ReadyReplicas += ready
 			status.UpdatedReplicas += updated
-			serving.observe(childRoleKey(role.Name, name), ready, false)
 			if known {
 				child := &status.SubRoleStatuses[i]
 				child.Replicas++
@@ -522,13 +217,6 @@ func (m *LeaderWorkerSetManager) subRoleStatus(ctx context.Context, role *disagg
 		}
 	}
 	return status, assigned, nil
-}
-
-func groupReadyReplicas(group replicagroups.Group) int32 {
-	if group.Ready && !group.Terminating {
-		return 1
-	}
-	return 0
 }
 
 func setRoleStatuses(disaggregatedSet *disaggregatedsetv1.DisaggregatedSet, roleStatuses []disaggregatedsetv1.RoleStatus) bool {
@@ -544,7 +232,7 @@ func disaggregatedSetCondition(disaggregatedSet *disaggregatedsetv1.Disaggregate
 	reason, message := "RolloutInProgress", "Not all roles have reached their desired replica count, ready and updated to the current revision"
 	if len(unresolvedRoles) > 0 {
 		reason = "ReplicaTargetsUnresolved"
-		message = fmt.Sprintf("DisaggregatedSetRoleScaler could not be created or adopted for roles: %s", listRoles(unresolvedRoles))
+		message = fmt.Sprintf("DisaggregatedSetRoleScaler could not be created or adopted for roles: %s", strings.Join(unresolvedRoles, ", "))
 	} else if available {
 		condType = disaggregatedsetv1.DisaggregatedSetAvailable
 		reason, message = "AllRolesReady", "All roles have reached their desired replica count, ready and updated to the current revision"

@@ -10,9 +10,14 @@ A **Role** in DisaggregatedSet represents a distinct operational phase in a disa
 
 ## Relationship to Child LeaderWorkerSets
 
-Within each slice and revision, each role maps to its own child `LeaderWorkerSet`, managed by the DisaggregatedSet controller:
+Each role defined in a `DisaggregatedSet` specification maps directly to an independent child `LeaderWorkerSet` managed by the DisaggregatedSet controller:
 
-{{< ds-explorer kind="roles" >}}
+```
+DisaggregatedSet "my-inference"
+├── roles[0]: prefill  →  LeaderWorkerSet "my-inference-0-<rev>-prefill"
+├── roles[1]: decode   →  LeaderWorkerSet "my-inference-0-<rev>-decode"
+└── roles[2]: encode   →  LeaderWorkerSet "my-inference-0-<rev>-encode"
+```
 
 Child LeaderWorkerSets follow the naming convention:
 `<DisaggregatedSet-name>-<slice>-<revision-hash>-<role-name>`

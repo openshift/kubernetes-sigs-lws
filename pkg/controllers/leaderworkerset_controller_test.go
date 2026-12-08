@@ -18,14 +18,12 @@ package controllers
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -33,7 +31,6 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -47,13 +44,11 @@ import (
 	disaggregatedset "sigs.k8s.io/lws/api/disaggregatedset/v1"
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
 
-	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/lws/pkg/metrics"
 	"sigs.k8s.io/lws/pkg/schedulerprovider"
 	revisionutils "sigs.k8s.io/lws/pkg/utils/revision"
 	"sigs.k8s.io/lws/test/wrappers"
@@ -68,7 +63,7 @@ func TestParallelWorkerCleanupOwnership(t *testing.T) {
 	for _, identity := range []leaderworkerset.GroupIdentityType{leaderworkerset.GroupIdentityOrdinal, leaderworkerset.GroupIdentityHash} {
 		scenarios := []string{"owned", "unowned", "missing leader", "replaced leader", "wrong owner kind", "wrong owner version", "missing workload", "replaced workload", "foreign LWS", "read error", "replacement during delete"}
 		if identity == leaderworkerset.GroupIdentityHash {
-			scenarios = append(scenarios, "replaced replica set", "missing replica set", "replica set read error", "literal without setup")
+			scenarios = append(scenarios, "replaced replica set", "missing replica set", "replica set read error", "constructor without setup", "literal without setup")
 		}
 		for _, scenario := range scenarios {
 			t.Run(string(identity)+"/"+scenario, func(t *testing.T) {
@@ -84,13 +79,7 @@ func TestParallelWorkerCleanupOwnership(t *testing.T) {
 				objects := []client.Object{lws}
 				if identity == leaderworkerset.GroupIdentityHash {
 					workload = &appsv1.Deployment{ObjectMeta: workloadMeta}
-					rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{
-						Name:            "model-rs",
-						Namespace:       lws.Namespace,
-						UID:             "rs",
-						Labels:          map[string]string{leaderworkerset.SetNameLabelKey: lws.Name},
-						OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(workload, appsv1.SchemeGroupVersion.WithKind("Deployment"))},
-					}}
+					rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "model-rs", Namespace: lws.Namespace, UID: "rs", OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(workload, appsv1.SchemeGroupVersion.WithKind("Deployment"))}}}
 					if scenario != "missing replica set" {
 						objects = append(objects, rs)
 					}
@@ -127,16 +116,14 @@ func TestParallelWorkerCleanupOwnership(t *testing.T) {
 					objects = append(objects, leader)
 				}
 				storage := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
-				withoutSetup := scenario == "literal without setup"
-				replicaSetReads := 0
+				withoutSetup := scenario == "constructor without setup" || scenario == "literal without setup"
 				cl := interceptor.NewClient(storage, interceptor.Funcs{
 					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-						if _, isReplicaSet := obj.(*appsv1.ReplicaSet); isReplicaSet {
-							replicaSetReads++
-							if scenario == "replica set read error" {
-								return fmt.Errorf("owner lookup failed")
-							}
-						} else if scenario == "read error" {
+						_, isReplicaSet := obj.(*appsv1.ReplicaSet)
+						if !withoutSetup {
+							require.False(t, isReplicaSet, "ReplicaSet lookup must bypass the manager cache")
+						}
+						if scenario == "read error" {
 							return fmt.Errorf("owner lookup failed")
 						}
 						return c.Get(ctx, key, obj, opts...)
@@ -158,15 +145,31 @@ func TestParallelWorkerCleanupOwnership(t *testing.T) {
 					},
 				})
 				r := NewLeaderWorkerSetReconciler(cl, scheme, events.NewFakeRecorder(5))
-				if scenario == "literal without setup" {
+				apiReads := 0
+				apiReader := interceptor.NewClient(storage, interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						apiReads++
+						require.IsType(t, &appsv1.ReplicaSet{}, obj, "other owner lookups must stay cached")
+						if scenario == "replica set read error" {
+							return fmt.Errorf("owner lookup failed")
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				})
+				switch scenario {
+				case "constructor without setup":
+					require.NotNil(t, r.apiReader, "constructor should provide a usable default reader")
+				case "literal without setup":
 					r = &LeaderWorkerSetReconciler{Client: cl, Scheme: scheme}
+				default:
+					r.apiReader = apiReader
 				}
 				var err error
 				require.NotPanics(t, func() { err = r.deleteWorkerStatefulSets(t.Context(), lws) })
-				if identity == leaderworkerset.GroupIdentityOrdinal {
-					require.Zero(t, replicaSetReads)
-				} else if scenario == "owned" || withoutSetup {
-					require.Equal(t, 1, replicaSetReads)
+				if identity == leaderworkerset.GroupIdentityOrdinal || withoutSetup {
+					require.Zero(t, apiReads)
+				} else if scenario == "owned" {
+					require.Equal(t, 1, apiReads)
 				}
 				switch scenario {
 				case "read error", "replica set read error":
@@ -201,7 +204,6 @@ func TestParallelWorkerCleanupReusesReplicaSets(t *testing.T) {
 	}}
 	rsA := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{
 		Name: "rs-a", Namespace: lws.Namespace, UID: "rs-a",
-		Labels:          map[string]string{leaderworkerset.SetNameLabelKey: lws.Name},
 		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(deployment, appsv1.SchemeGroupVersion.WithKind("Deployment"))},
 	}}
 	rsB := rsA.DeepCopy()
@@ -224,16 +226,22 @@ func TestParallelWorkerCleanupReusesReplicaSets(t *testing.T) {
 		objects = append(objects, leader, workers)
 	}
 	storage := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
-	reads := map[string]int{}
 	cl := interceptor.NewClient(storage, interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if _, isReplicaSet := obj.(*appsv1.ReplicaSet); isReplicaSet {
-				reads[key.Name]++
-			}
+			_, isReplicaSet := obj.(*appsv1.ReplicaSet)
+			require.False(t, isReplicaSet, "ReplicaSet lookup must bypass the manager cache")
 			return c.Get(ctx, key, obj, opts...)
 		},
 	})
 	r := NewLeaderWorkerSetReconciler(cl, scheme, events.NewFakeRecorder(5))
+	reads := map[string]int{}
+	r.apiReader = interceptor.NewClient(storage, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			require.IsType(t, &appsv1.ReplicaSet{}, obj)
+			reads[key.Name]++
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
 	require.NoError(t, r.deleteWorkerStatefulSets(t.Context(), lws))
 	require.Equal(t, map[string]int{"rs-a": 1, "rs-b": 1}, reads, "read each owner once, including missing owners")
 	var remaining appsv1.StatefulSetList
@@ -247,39 +255,6 @@ func TestParallelWorkerCleanupReusesReplicaSets(t *testing.T) {
 	require.NoError(t, storage.List(t.Context(), &remaining))
 	require.Len(t, remaining.Items, 1)
 	require.Equal(t, "model-2", remaining.Items[0].Name, "a reused ReplicaSet must still match each leader's owner UID")
-}
-
-func TestConfigureCacheOptions(t *testing.T) {
-	t.Run("nil ByObject map", func(t *testing.T) {
-		var opts ctrlcache.Options
-		require.NoError(t, ConfigureCacheOptions(&opts))
-		require.Len(t, opts.ByObject, 1)
-	})
-
-	t.Run("preserves existing ByObject entries and scopes ReplicaSets", func(t *testing.T) {
-		existingPodKey := &corev1.Pod{}
-		opts := ctrlcache.Options{
-			ByObject: map[client.Object]ctrlcache.ByObject{
-				existingPodKey: {},
-			},
-		}
-		require.NoError(t, ConfigureCacheOptions(&opts))
-		require.Contains(t, opts.ByObject, existingPodKey, "existing ByObject entries must be preserved")
-
-		var rsByObj *ctrlcache.ByObject
-		for obj, byObj := range opts.ByObject {
-			if _, ok := obj.(*appsv1.ReplicaSet); ok {
-				copied := byObj
-				rsByObj = &copied
-				break
-			}
-		}
-		require.NotNil(t, rsByObj)
-		require.NotNil(t, rsByObj.Label)
-		require.Equal(t, leaderworkerset.SetNameLabelKey, rsByObj.Label.String())
-		require.True(t, rsByObj.Label.Matches(labels.Set{leaderworkerset.SetNameLabelKey: "model"}))
-		require.False(t, rsByObj.Label.Matches(labels.Set{"app": "other"}))
-	})
 }
 
 func TestLeaderStatefulSetApplyConfig(t *testing.T) {
@@ -1558,234 +1533,6 @@ func TestGetUpdatedRevision(t *testing.T) {
 	}
 }
 
-// legacyRevision turns a revision into one created before revisions recorded
-// placement: no placement-recorded marker and no placementPolicy in its data.
-func legacyRevision(t *testing.T, revision *appsv1.ControllerRevision) *appsv1.ControllerRevision {
-	t.Helper()
-	revision = revision.DeepCopy()
-	revision.Annotations = nil
-	var patch map[string]interface{}
-	if err := json.Unmarshal(revision.Data.Raw, &patch); err != nil {
-		t.Fatal(err)
-	}
-	delete(patch["spec"].(map[string]interface{}), "placementPolicy")
-	raw, err := json.Marshal(patch)
-	if err != nil {
-		t.Fatal(err)
-	}
-	revision.Data.Raw = raw
-	return revision
-}
-
-// leaderTemplateAnnotations returns the exclusive-topology annotations a
-// controller puts on the leader pod template of lws.
-func leaderTemplateAnnotations(lws *leaderworkerset.LeaderWorkerSet) map[string]string {
-	annotations := map[string]string{}
-	for _, key := range []string{leaderworkerset.ExclusiveKeyAnnotationKey, leaderworkerset.SubGroupExclusiveKeyAnnotationKey} {
-		if value := lws.Annotations[key]; value != "" {
-			annotations[key] = value
-		}
-	}
-	return annotations
-}
-
-func TestGetUpdatedRevisionRecordsPlacementInLegacyRevision(t *testing.T) {
-	withAnnotation := func(lws *leaderworkerset.LeaderWorkerSet, topology string) *leaderworkerset.LeaderWorkerSet {
-		lws = lws.DeepCopy()
-		if lws.Annotations == nil {
-			lws.Annotations = map[string]string{}
-		}
-		if topology == "" {
-			delete(lws.Annotations, leaderworkerset.ExclusiveKeyAnnotationKey)
-		} else {
-			lws.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey] = topology
-		}
-		return lws
-	}
-	base := wrappers.BuildLeaderWorkerSet("default").Obj()
-	base.UID = "lws-uid"
-
-	tests := []struct {
-		name string
-		// live is the LeaderWorkerSet when the upgraded controller first
-		// reconciles; next is the same LeaderWorkerSet after a later change.
-		live, next *leaderworkerset.LeaderWorkerSet
-	}{
-		{
-			name: "annotation added after upgrade",
-			live: base,
-			next: withAnnotation(base, "rack"),
-		},
-		{
-			name: "annotation changed after upgrade",
-			live: withAnnotation(base, "rack"),
-			next: withAnnotation(base, "zone"),
-		},
-		{
-			name: "annotation removed after upgrade",
-			live: withAnnotation(base, "rack"),
-			next: withAnnotation(base, ""),
-		},
-		{
-			name: "annotation moved to a different field value after upgrade",
-			live: withAnnotation(base, "rack"),
-			next: func() *leaderworkerset.LeaderWorkerSet {
-				lws := withAnnotation(base, "")
-				lws.Spec.PlacementPolicy = &leaderworkerset.PlacementPolicy{Type: leaderworkerset.PlacementExclusiveTopology, Topology: "zone"}
-				return lws
-			}(),
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.TODO()
-			k8sClient := fake.NewClientBuilder().Build()
-			reconciler := &LeaderWorkerSetReconciler{
-				Client:                k8sClient,
-				Record:                fakeEventRecorder{},
-				revisionEqualityCache: lru.New(100),
-			}
-			fresh, err := revisionutils.NewRevision(ctx, k8sClient, tc.live, "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			legacy := legacyRevision(t, fresh)
-			if err := k8sClient.Create(ctx, legacy); err != nil {
-				t.Fatal(err)
-			}
-			revisionKey := revisionutils.GetRevisionKey(legacy)
-
-			// The first reconcile after the upgrade re-records the legacy
-			// revision under the same key, with the placement the previous
-			// controller put into the leader template, and then keeps it.
-			if _, err := reconciler.recordPlacementInRevision(ctx, tc.live, legacy, leaderTemplateAnnotations(tc.live)); err != nil {
-				t.Fatal(err)
-			}
-			revisions := &appsv1.ControllerRevisionList{}
-			if err := k8sClient.List(ctx, revisions); err != nil {
-				t.Fatal(err)
-			}
-			if len(revisions.Items) != 1 {
-				t.Fatalf("got %d revisions, want the legacy revision replaced by one re-recorded revision", len(revisions.Items))
-			}
-			migrated := &revisions.Items[0]
-			if migrated.Name == legacy.Name {
-				t.Fatal("the legacy revision was not replaced")
-			}
-			if got := revisionutils.GetRevisionKey(migrated); got != revisionKey {
-				t.Errorf("re-recorded revision key = %q, want %q", got, revisionKey)
-			}
-			if recorded, err := revisionutils.RecordsPlacement(migrated); err != nil || !recorded {
-				t.Errorf("re-recorded revision records placement = %t (err %v), want true", recorded, err)
-			}
-
-			// A later reconcile of the unchanged object keeps the revision.
-			if updated, err := reconciler.getUpdatedRevision(ctx, tc.live, migrated); err != nil || updated != nil {
-				t.Errorf("unchanged object after re-recording: update = %v, err = %v; want no update", updated != nil, err)
-			}
-
-			// A placement change now creates a new revision, so it rolls out.
-			next := tc.next.DeepCopy()
-			next.Generation = tc.live.Generation
-			updated, err := reconciler.getUpdatedRevision(ctx, next, migrated)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if updated == nil {
-				t.Error("a placement change after re-recording did not create a new revision")
-			}
-		})
-	}
-}
-
-// TestRecordPlacementInLegacyRevisionBeforeComparing covers changes that are
-// already in the LeaderWorkerSet when the upgraded controller first reconciles
-// it. Placement is recorded from the leader template before revisions are
-// compared, so a move that keeps placement keeps the revision, and a change the
-// groups do not run with yet rolls out.
-func TestRecordPlacementInLegacyRevisionBeforeComparing(t *testing.T) {
-	base := wrappers.BuildLeaderWorkerSet("default").Obj()
-	base.UID = "lws-uid"
-	rack := base.DeepCopy()
-	rack.Annotations = map[string]string{leaderworkerset.ExclusiveKeyAnnotationKey: "rack"}
-	withField := func(lws *leaderworkerset.LeaderWorkerSet, topology string) *leaderworkerset.LeaderWorkerSet {
-		lws = lws.DeepCopy()
-		delete(lws.Annotations, leaderworkerset.ExclusiveKeyAnnotationKey)
-		lws.Spec.PlacementPolicy = &leaderworkerset.PlacementPolicy{Type: leaderworkerset.PlacementExclusiveTopology, Topology: topology}
-		return lws
-	}
-	zone := base.DeepCopy()
-	zone.Annotations = map[string]string{leaderworkerset.ExclusiveKeyAnnotationKey: "zone"}
-
-	tests := []struct {
-		name string
-		// applied is the LeaderWorkerSet the previous controller last applied;
-		// live is what the upgraded controller first reconciles.
-		applied, live *leaderworkerset.LeaderWorkerSet
-		wantUpdate    bool
-	}{
-		{
-			name:    "annotation moved to an equal field in one update",
-			applied: rack,
-			live:    withField(rack, "rack"),
-		},
-		{
-			name:       "annotation moved to a different field value",
-			applied:    rack,
-			live:       withField(rack, "zone"),
-			wantUpdate: true,
-		},
-		{
-			name:       "annotation changed while the controller was upgraded",
-			applied:    rack,
-			live:       zone,
-			wantUpdate: true,
-		},
-		{
-			name:       "field added while the controller was upgraded",
-			applied:    base,
-			live:       withField(base, "rack"),
-			wantUpdate: true,
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.TODO()
-			k8sClient := fake.NewClientBuilder().Build()
-			reconciler := &LeaderWorkerSetReconciler{
-				Client:                k8sClient,
-				Record:                fakeEventRecorder{},
-				revisionEqualityCache: lru.New(100),
-			}
-			fresh, err := revisionutils.NewRevision(ctx, k8sClient, tc.applied, "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			legacy := legacyRevision(t, fresh)
-			if err := k8sClient.Create(ctx, legacy); err != nil {
-				t.Fatal(err)
-			}
-			live := tc.live.DeepCopy()
-			live.Generation = tc.applied.Generation
-
-			migrated, err := reconciler.recordPlacementInRevision(ctx, live, legacy, leaderTemplateAnnotations(tc.applied))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got, want := revisionutils.GetRevisionKey(migrated), revisionutils.GetRevisionKey(legacy); got != want {
-				t.Fatalf("re-recorded revision key = %q, want %q", got, want)
-			}
-			updated, err := reconciler.getUpdatedRevision(ctx, live, migrated)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := updated != nil; got != tc.wantUpdate {
-				t.Errorf("creates a new revision = %t, want %t", got, tc.wantUpdate)
-			}
-		})
-	}
-}
-
 func TestEnqueueLWSRequests(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -1935,31 +1682,11 @@ func TestLeaderWorkerSetPodWatchPredicate(t *testing.T) {
 		r := &LeaderWorkerSetReconciler{SchedulerProvider: k8sProvider}
 		pred := r.podWatchPredicate()
 
-		hashWorkerPod := workerPod.DeepCopy()
-		hashWorkerPod.Annotations = map[string]string{
-			leaderworkerset.GroupIdentityAnnotationKey: string(leaderworkerset.GroupIdentityHash),
-		}
-		unindexedPod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "unrelated-pod",
-				Namespace: "default",
-				Labels: map[string]string{
-					leaderworkerset.SetNameLabelKey: "test-lws",
-				},
-			},
-		}
-
 		if !pred.Create(event.CreateEvent{Object: leaderPod}) {
 			t.Errorf("expected Create(leaderPod) to be true, got false")
 		}
-		if !pred.Create(event.CreateEvent{Object: workerPod}) {
-			t.Errorf("expected Create(Ordinal workerPod) to be true, got false")
-		}
-		if pred.Create(event.CreateEvent{Object: hashWorkerPod}) {
-			t.Errorf("expected Create(Hash workerPod) to be false, got true")
-		}
-		if pred.Create(event.CreateEvent{Object: unindexedPod}) {
-			t.Errorf("expected Create(unindexedPod) to be false, got true")
+		if pred.Create(event.CreateEvent{Object: workerPod}) {
+			t.Errorf("expected Create(workerPod) to be false, got true")
 		}
 		if pred.Create(event.CreateEvent{Object: nil}) {
 			t.Errorf("expected Create(nil) to be false, got true")
@@ -2500,6 +2227,56 @@ func TestPruneScaledDownGroupRestartCountsPreservesActiveSurgeReplica(t *testing
 	}
 }
 
+func TestCalculateContinuousReadyReplicas(t *testing.T) {
+	tests := []struct {
+		name   string
+		states []replicaState
+		want   int32
+	}{
+		{
+			name:   "no replicas",
+			states: nil,
+			want:   0,
+		},
+		{
+			name: "all replicas ready and updated",
+			states: []replicaState{
+				{ready: true, updated: true},
+				{ready: true, updated: true},
+				{ready: true, updated: true},
+			},
+			want: 3,
+		},
+		{
+			name: "counting stops at the first replica that is not updated",
+			states: []replicaState{
+				{ready: true, updated: true},
+				{ready: true, updated: false},
+				{ready: true, updated: true},
+			},
+			want: 1,
+		},
+		{
+			name: "an updated but not ready tail replica counts as zero",
+			states: []replicaState{
+				{ready: true, updated: true},
+				{ready: true, updated: true},
+				{ready: false, updated: true},
+			},
+			want: 0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := calculateContinuousReadyReplicas(tc.states)
+			if got != tc.want {
+				t.Fatalf("calculateContinuousReadyReplicas()=%d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestCalculateLWSUnreadyReplicas(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -2758,114 +2535,4 @@ func TestPodTerminationPolicyApplyConfigAndDeletion(t *testing.T) {
 			t.Errorf("expected worker statefulset to be retained under Sequential policy, got %d", len(stsList.Items))
 		}
 	})
-}
-
-func TestLeaderWorkerSetReconcilerClearsMetricsOfDeletedLWS(t *testing.T) {
-	scheme := podCtrlTestScheme(t)
-	gone := types.NamespacedName{Namespace: "metrics-deleted", Name: "test-sample"}
-	kept := types.NamespacedName{Namespace: "metrics-kept", Name: "test-sample"}
-	metrics.GroupRecreated(gone.Namespace, gone.Name, metrics.GroupRecreateReasonPodRestart)
-	metrics.GroupRecreated(gone.Namespace, gone.Name, metrics.GroupRecreateReasonUpgradeSplit)
-	metrics.GroupRestartBudgetExhausted(gone.Namespace, gone.Name)
-	metrics.GroupRestartBackedOff(gone.Namespace, gone.Name)
-	metrics.GroupRecreated(kept.Namespace, kept.Name, metrics.GroupRecreateReasonPodRestart)
-	t.Cleanup(func() { metrics.ClearLeaderWorkerSet(kept.Namespace, kept.Name) })
-
-	r := NewLeaderWorkerSetReconciler(fake.NewClientBuilder().WithScheme(scheme).Build(), scheme, fakeEventRecorder{})
-	if _, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: gone}); err != nil {
-		t.Fatalf("Reconcile() error = %v", err)
-	}
-
-	// DeleteLabelValues reports whether the series existed.
-	for name, existed := range map[string]bool{
-		"group_recreations_total PodRestart":   metrics.GroupRecreationsTotal.DeleteLabelValues(gone.Namespace, gone.Name, metrics.GroupRecreateReasonPodRestart),
-		"group_recreations_total UpgradeSplit": metrics.GroupRecreationsTotal.DeleteLabelValues(gone.Namespace, gone.Name, metrics.GroupRecreateReasonUpgradeSplit),
-		"group_restart_budget_exhausted_total": metrics.GroupRestartBudgetExhaustedTotal.DeleteLabelValues(gone.Namespace, gone.Name),
-		"group_restart_backoffs_total":         metrics.GroupRestartBackoffsTotal.DeleteLabelValues(gone.Namespace, gone.Name),
-	} {
-		if existed {
-			t.Errorf("the deleted LeaderWorkerSet still has a %s series", name)
-		}
-	}
-	if got := testutil.ToFloat64(metrics.GroupRecreationsTotal.WithLabelValues(kept.Namespace, kept.Name, metrics.GroupRecreateReasonPodRestart)); got != 1 {
-		t.Errorf("group_recreations_total of another LeaderWorkerSet = %v, want 1", got)
-	}
-}
-
-func TestLeaderWorkerSetReconcilerInitializesMetrics(t *testing.T) {
-	scheme := podCtrlTestScheme(t)
-	lws := wrappers.BuildLeaderWorkerSet("metrics-init").Obj()
-	t.Cleanup(func() { metrics.ClearLeaderWorkerSet(lws.Namespace, lws.Name) })
-
-	r := NewLeaderWorkerSetReconciler(fake.NewClientBuilder().WithScheme(scheme).WithObjects(lws).WithStatusSubresource(lws).Build(), scheme, fakeEventRecorder{})
-	if _, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(lws)}); err != nil {
-		t.Fatalf("Reconcile() error = %v", err)
-	}
-
-	for name, existed := range map[string]bool{
-		"group_recreations_total PodRestart":   metrics.GroupRecreationsTotal.DeleteLabelValues(lws.Namespace, lws.Name, metrics.GroupRecreateReasonPodRestart),
-		"group_recreations_total UpgradeSplit": metrics.GroupRecreationsTotal.DeleteLabelValues(lws.Namespace, lws.Name, metrics.GroupRecreateReasonUpgradeSplit),
-		"group_restart_budget_exhausted_total": metrics.GroupRestartBudgetExhaustedTotal.DeleteLabelValues(lws.Namespace, lws.Name),
-		"group_restart_backoffs_total":         metrics.GroupRestartBackoffsTotal.DeleteLabelValues(lws.Namespace, lws.Name),
-	} {
-		if !existed {
-			t.Errorf("the LeaderWorkerSet has no %s series", name)
-		}
-	}
-}
-
-func TestLeaderPodTemplateExclusivePlacement(t *testing.T) {
-	annotations := map[string]string{
-		leaderworkerset.ExclusiveKeyAnnotationKey:         "zone",
-		leaderworkerset.SubGroupExclusiveKeyAnnotationKey: "rack",
-	}
-	tests := []struct {
-		name            string
-		annotations     map[string]string
-		policy          *leaderworkerset.PlacementPolicy
-		wantGroupKey    string
-		wantSubGroupKey string
-	}{
-		{
-			name: "placementPolicy",
-			policy: &leaderworkerset.PlacementPolicy{Type: leaderworkerset.PlacementExclusiveTopology, Topology: "block",
-				SubGroup: &leaderworkerset.SubGroupPlacementPolicy{Type: leaderworkerset.PlacementExclusiveTopology, Topology: "host"}},
-			wantGroupKey:    "block",
-			wantSubGroupKey: "host",
-		},
-		{
-			name:        "placementPolicy takes precedence over the annotations",
-			annotations: annotations,
-			policy: &leaderworkerset.PlacementPolicy{Type: leaderworkerset.PlacementExclusiveTopology, Topology: "block",
-				SubGroup: &leaderworkerset.SubGroupPlacementPolicy{Type: leaderworkerset.PlacementExclusiveTopology, Topology: "host"}},
-			wantGroupKey:    "block",
-			wantSubGroupKey: "host",
-		},
-		{
-			name:        "a None group level falls back to the annotation",
-			annotations: annotations,
-			policy: &leaderworkerset.PlacementPolicy{Type: leaderworkerset.PlacementNone,
-				SubGroup: &leaderworkerset.SubGroupPlacementPolicy{Type: leaderworkerset.PlacementExclusiveTopology, Topology: "rack"}},
-			wantGroupKey:    "zone",
-			wantSubGroupKey: "rack",
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			lws := wrappers.BuildLeaderWorkerSet("default").Size(4).SubGroupSize(2).
-				SubGroupType(leaderworkerset.SubGroupPolicyTypeLeaderWorker).Annotation(tc.annotations).Obj()
-			lws.Spec.PlacementPolicy = tc.policy
-			podTemplate, err := buildLeaderPodTemplateApplyConfiguration(lws, "revision-1")
-			if err != nil {
-				t.Fatalf("failed with error: %s", err.Error())
-			}
-			if got := podTemplate.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey]; got != tc.wantGroupKey {
-				t.Errorf("exclusive-topology annotation = %q, want %q", got, tc.wantGroupKey)
-			}
-			if got := podTemplate.Annotations[leaderworkerset.SubGroupExclusiveKeyAnnotationKey]; got != tc.wantSubGroupKey {
-				t.Errorf("subgroup-exclusive-topology annotation = %q, want %q", got, tc.wantSubGroupKey)
-			}
-		})
-	}
 }

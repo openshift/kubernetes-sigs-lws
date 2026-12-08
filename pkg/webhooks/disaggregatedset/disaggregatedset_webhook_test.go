@@ -24,14 +24,12 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 
 	disaggv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
-	accelerator "sigs.k8s.io/lws/pkg/utils/accelerators"
 	disaggutils "sigs.k8s.io/lws/pkg/utils/disaggregatedset"
 	"sigs.k8s.io/lws/pkg/webhooks"
 	"sigs.k8s.io/lws/test/wrappers"
@@ -400,24 +398,6 @@ func TestValidateCreate(t *testing.T) {
 			},
 			expectError: true,
 			errorMsg:    "topology",
-		},
-		{
-			name: "invalid placement policy with malformed topology key",
-			obj: &disaggv1.DisaggregatedSet{
-				ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
-				Spec: disaggv1.DisaggregatedSetSpec{
-					PlacementPolicy: &disaggv1.PlacementPolicy{
-						Type:     disaggv1.PlacementExclusiveSlice,
-						Topology: "invalid topology key",
-					},
-					Roles: []disaggv1.DisaggregatedRoleSpec{
-						{Name: "prefill", LeaderWorkerSetTemplateSpec: leaderworkerset.LeaderWorkerSetTemplateSpec{Spec: leaderworkerset.LeaderWorkerSetSpec{Replicas: ptr.To(int32(2))}}},
-						{Name: "decode", LeaderWorkerSetTemplateSpec: leaderworkerset.LeaderWorkerSetTemplateSpec{Spec: leaderworkerset.LeaderWorkerSetSpec{Replicas: ptr.To(int32(2))}}},
-					},
-				},
-			},
-			expectError: true,
-			errorMsg:    "spec.placementPolicy.topology",
 		},
 		{
 			name: "invalid placement policy combined with LWS exclusive-topology annotation",
@@ -1090,7 +1070,6 @@ func TestValidateUpdate(t *testing.T) {
 
 	t.Run("role annotations preserve legacy templates", func(t *testing.T) {
 		subgroupKey := leaderworkerset.SubGroupExclusiveKeyAnnotationKey
-		groupKey := leaderworkerset.ExclusiveKeyAnnotationKey
 		for _, tc := range []struct {
 			name                        string
 			oldAnnotations, annotations map[string]string
@@ -1137,17 +1116,6 @@ func TestValidateUpdate(t *testing.T) {
 			{
 				name:           "revalidate removed empty subgroup annotation",
 				oldAnnotations: map[string]string{subgroupKey: ""},
-				wantError:      "spec.roles[0].spec.leaderWorkerTemplate.subGroupPolicy.subGroupSize",
-			},
-			{
-				name:           "preserve unchanged exclusive-topology annotation",
-				oldAnnotations: map[string]string{groupKey: "rack"},
-				annotations:    map[string]string{groupKey: "rack", "example.com/note": "new"},
-			},
-			{
-				name:           "revalidate changed exclusive-topology annotation",
-				oldAnnotations: map[string]string{groupKey: "rack"},
-				annotations:    map[string]string{groupKey: "zone"},
 				wantError:      "spec.roles[0].spec.leaderWorkerTemplate.subGroupPolicy.subGroupSize",
 			},
 		} {
@@ -1266,89 +1234,6 @@ func TestValidateUpdate(t *testing.T) {
 			})
 		}
 	})
-
-	t.Run("placement policy topology update", func(t *testing.T) {
-		for _, tc := range []struct {
-			name      string
-			oldPolicy *disaggv1.PlacementPolicy
-			newPolicy *disaggv1.PlacementPolicy
-			wantError string
-		}{
-			{
-				name: "unchanged invalid topology key is accepted",
-				oldPolicy: &disaggv1.PlacementPolicy{
-					Type:     disaggv1.PlacementExclusiveSlice,
-					Topology: "invalid topology key",
-				},
-				newPolicy: &disaggv1.PlacementPolicy{
-					Type:     disaggv1.PlacementExclusiveSlice,
-					Topology: "invalid topology key",
-				},
-			},
-			{
-				name: "changed invalid topology key is rejected",
-				oldPolicy: &disaggv1.PlacementPolicy{
-					Type:     disaggv1.PlacementExclusiveSlice,
-					Topology: "invalid topology key",
-				},
-				newPolicy: &disaggv1.PlacementPolicy{
-					Type:     disaggv1.PlacementExclusiveSlice,
-					Topology: "another invalid key",
-				},
-				wantError: "spec.placementPolicy.topology",
-			},
-			{
-				name: "newly added invalid topology key is rejected",
-				newPolicy: &disaggv1.PlacementPolicy{
-					Type:     disaggv1.PlacementExclusiveSlice,
-					Topology: "invalid topology key",
-				},
-				wantError: "spec.placementPolicy.topology",
-			},
-			{
-				name: "updating to valid topology key is accepted",
-				oldPolicy: &disaggv1.PlacementPolicy{
-					Type:     disaggv1.PlacementExclusiveSlice,
-					Topology: "invalid topology key",
-				},
-				newPolicy: &disaggv1.PlacementPolicy{
-					Type:     disaggv1.PlacementExclusiveSlice,
-					Topology: "kubernetes.io/hostname",
-				},
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				oldObj := validObj.DeepCopy()
-				oldObj.Spec.PlacementPolicy = tc.oldPolicy
-				newObj := validObj.DeepCopy()
-				newObj.Spec.PlacementPolicy = tc.newPolicy
-				original, before := oldObj.DeepCopy(), newObj.DeepCopy()
-				_, err := webhook.ValidateUpdate(ctx, oldObj, newObj)
-				require.Equal(t, original, oldObj)
-				require.Equal(t, before, newObj)
-				if tc.wantError != "" {
-					require.ErrorContains(t, err, tc.wantError)
-				} else {
-					require.NoError(t, err)
-				}
-			})
-		}
-	})
-
-	t.Run("finalizer removal with unchanged invalid topology key", func(t *testing.T) {
-		oldObj := validObj.DeepCopy()
-		oldObj.Finalizers = []string{"example.com/cleanup"}
-		now := metav1.Now()
-		oldObj.DeletionTimestamp = &now
-		oldObj.Spec.PlacementPolicy = &disaggv1.PlacementPolicy{
-			Type:     disaggv1.PlacementExclusiveSlice,
-			Topology: "invalid topology key",
-		}
-		newObj := oldObj.DeepCopy()
-		newObj.Finalizers = nil
-		_, err := webhook.ValidateUpdate(ctx, oldObj, newObj)
-		require.NoError(t, err)
-	})
 }
 
 func TestValidateDelete(t *testing.T) {
@@ -1415,54 +1300,6 @@ func TestValidateExternalScalingRules(t *testing.T) {
 		updated.Spec.Roles[0].Spec.RolloutStrategy.RollingUpdateConfiguration.MaxUnavailable = intstr.FromInt32(0)
 		_, err = webhook.ValidateUpdate(ctx, oldObj, updated)
 		require.ErrorContains(t, err, "spec.roles[0].spec.rolloutStrategy.rollingUpdateConfiguration.maxUnavailable")
-	})
-
-	t.Run("validates External budgets without a replica count", func(t *testing.T) {
-		zero, zeroPercent, quarter := intstr.FromInt32(0), intstr.FromString("0%"), intstr.FromString("25%")
-		for _, tc := range []struct {
-			name        string
-			replicas    int32
-			external    bool
-			unavailable intstr.IntOrString
-			wantError   bool
-		}{
-			{name: "External percentage that rounds to zero at its replicas", replicas: 1, external: true, unavailable: quarter},
-			{name: "External percentage with replicas above one", replicas: 3, external: true, unavailable: quarter},
-			{name: "External zero percentage", replicas: 1, external: true, unavailable: zeroPercent, wantError: true},
-			{name: "External zero integer", replicas: 3, external: true, unavailable: zero, wantError: true},
-			{name: "Static percentage that rounds to zero", replicas: 3, unavailable: quarter, wantError: true},
-			{name: "Static percentage that resolves to one", replicas: 4, unavailable: quarter},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				obj := wrappers.BuildDisaggregatedSet("test", "default").
-					WithRole("prefill", 1, "nginx").
-					WithRole("decode", 1, "nginx").Obj()
-				for i := range obj.Spec.Roles {
-					role := &obj.Spec.Roles[i]
-					role.Spec.Replicas = ptr.To(tc.replicas)
-					role.Spec.RolloutStrategy.RollingUpdateConfiguration = &leaderworkerset.RollingUpdateConfiguration{
-						MaxSurge:       zero,
-						MaxUnavailable: tc.unavailable,
-					}
-					if tc.external {
-						role.Scaling = external
-					}
-				}
-				oldObj := obj.DeepCopy()
-				for i := range oldObj.Spec.Roles {
-					oldObj.Spec.Roles[i].Spec.RolloutStrategy.RollingUpdateConfiguration.MaxUnavailable = intstr.FromInt32(1)
-				}
-				_, createErr := webhook.ValidateCreate(ctx, obj)
-				_, updateErr := webhook.ValidateUpdate(ctx, oldObj, obj)
-				for _, err := range []error{createErr, updateErr} {
-					if tc.wantError {
-						require.ErrorContains(t, err, "spec.roles[0].spec.rolloutStrategy.rollingUpdateConfiguration.maxUnavailable")
-					} else {
-						require.NoError(t, err)
-					}
-				}
-			})
-		}
 	})
 
 	t.Run("warns when External + replicas > 1", func(t *testing.T) {
@@ -1734,160 +1571,4 @@ func TestValidateCreatePodTerminationPolicy(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestValidatePlacementWithRolePlacement(t *testing.T) {
-	const sliceTopology = "cloud.google.com/gke-nodepool"
-	tests := []struct {
-		name        string
-		annotations map[string]string
-		policy      *leaderworkerset.PlacementPolicy
-		subGroups   bool
-		errorMsg    string
-	}{
-		{
-			name:     "group placementPolicy on the slice topology",
-			policy:   &leaderworkerset.PlacementPolicy{Type: leaderworkerset.PlacementExclusiveTopology, Topology: sliceTopology},
-			errorMsg: "spec.roles[0].spec.placementPolicy.type: Forbidden",
-		},
-		{
-			name: "subgroup placementPolicy on the slice topology",
-			policy: &leaderworkerset.PlacementPolicy{Type: leaderworkerset.PlacementNone,
-				SubGroup: &leaderworkerset.SubGroupPlacementPolicy{Type: leaderworkerset.PlacementExclusiveTopology, Topology: sliceTopology}},
-			subGroups: true,
-			errorMsg:  "spec.roles[0].spec.placementPolicy.subGroup.type: Forbidden",
-		},
-		{
-			// The slice affinity and the group affinity are both required, so
-			// later groups of a slice cannot satisfy both and the slice splits.
-			name:     "group placementPolicy on a finer topology",
-			policy:   &leaderworkerset.PlacementPolicy{Type: leaderworkerset.PlacementExclusiveTopology, Topology: "kubernetes.io/hostname"},
-			errorMsg: "spec.roles[0].spec.placementPolicy.type: Forbidden",
-		},
-		{
-			name: "subgroup placementPolicy on a finer topology",
-			policy: &leaderworkerset.PlacementPolicy{Type: leaderworkerset.PlacementNone,
-				SubGroup: &leaderworkerset.SubGroupPlacementPolicy{Type: leaderworkerset.PlacementExclusiveTopology, Topology: "kubernetes.io/hostname"}},
-			subGroups: true,
-			errorMsg:  "spec.roles[0].spec.placementPolicy.subGroup.type: Forbidden",
-		},
-		{
-			name:        "exclusive-topology annotation on a finer topology",
-			annotations: map[string]string{leaderworkerset.ExclusiveKeyAnnotationKey: "kubernetes.io/hostname"},
-			errorMsg:    "spec.roles[0]: Forbidden",
-		},
-		{
-			name:        "subgroup-exclusive-topology annotation on a finer topology",
-			annotations: map[string]string{leaderworkerset.SubGroupExclusiveKeyAnnotationKey: "kubernetes.io/hostname"},
-			subGroups:   true,
-			errorMsg:    "spec.roles[0]: Forbidden",
-		},
-		{
-			name:   "placementPolicy None",
-			policy: &leaderworkerset.PlacementPolicy{Type: leaderworkerset.PlacementNone},
-		},
-	}
-
-	webhook := &DisaggregatedSetWebhook{}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			spec := leaderworkerset.LeaderWorkerSetSpec{Replicas: ptr.To(int32(2)), PlacementPolicy: tt.policy}
-			if tt.subGroups {
-				spec.LeaderWorkerTemplate.SubGroupPolicy = &leaderworkerset.SubGroupPolicy{SubGroupSize: ptr.To(int32(1))}
-			}
-			obj := &disaggv1.DisaggregatedSet{
-				ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
-				Spec: disaggv1.DisaggregatedSetSpec{
-					PlacementPolicy: &disaggv1.PlacementPolicy{
-						Type:     disaggv1.PlacementExclusiveSlice,
-						Topology: sliceTopology,
-					},
-					Roles: []disaggv1.DisaggregatedRoleSpec{
-						{Name: "prefill", LeaderWorkerSetTemplateSpec: leaderworkerset.LeaderWorkerSetTemplateSpec{
-							ObjectMeta: metav1.ObjectMeta{Annotations: tt.annotations}, Spec: spec}},
-						{Name: "decode", LeaderWorkerSetTemplateSpec: leaderworkerset.LeaderWorkerSetTemplateSpec{Spec: leaderworkerset.LeaderWorkerSetSpec{Replicas: ptr.To(int32(2))}}},
-					},
-				},
-			}
-			_, err := webhook.ValidateCreate(context.Background(), obj)
-			if tt.errorMsg == "" {
-				require.NoError(t, err)
-				return
-			}
-			require.Error(t, err)
-			require.Contains(t, err.Error(), tt.errorMsg)
-		})
-	}
-}
-
-func TestDisaggregatedSetTPUSubGroup(t *testing.T) {
-	webhook := &DisaggregatedSetWebhook{}
-	ctx := context.Background()
-	divergeDetail := "the TPU env and subgroup label partitions diverge"
-
-	podTemplate := func(name string, withTPU bool) corev1.PodTemplateSpec {
-		var limits corev1.ResourceList
-		if withTPU {
-			limits = corev1.ResourceList{accelerator.TpuResourceName: resource.MustParse("2")}
-		}
-		return corev1.PodTemplateSpec{
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{
-					Name:      name,
-					Image:     "busybox",
-					Resources: corev1.ResourceRequirements{Limits: limits},
-				}},
-			},
-		}
-	}
-	build := func(size, subGroupSize int32, leaderTPU, workerTPU bool) *disaggv1.DisaggregatedSet {
-		leader := podTemplate("leader", leaderTPU)
-		return &disaggv1.DisaggregatedSet{
-			ObjectMeta: metav1.ObjectMeta{Name: "model", Namespace: "default"},
-			Spec: disaggv1.DisaggregatedSetSpec{
-				Roles: []disaggv1.DisaggregatedRoleSpec{{
-					Name: "prefill",
-					LeaderWorkerSetTemplateSpec: leaderworkerset.LeaderWorkerSetTemplateSpec{
-						Spec: leaderworkerset.LeaderWorkerSetSpec{
-							Replicas: ptr.To[int32](1),
-							LeaderWorkerTemplate: leaderworkerset.LeaderWorkerTemplate{
-								Size: ptr.To(size),
-								SubGroupPolicy: &leaderworkerset.SubGroupPolicy{
-									SubGroupSize: ptr.To(subGroupSize),
-								},
-								LeaderTemplate: &leader,
-								WorkerTemplate: podTemplate("worker", workerTPU),
-							},
-						},
-					},
-				}},
-			},
-		}
-	}
-
-	t.Run("create rejects a cpu leader with tpu workers when size is divisible", func(t *testing.T) {
-		_, err := webhook.ValidateCreate(ctx, build(4, 2, false, true))
-		require.ErrorContains(t, err, divergeDetail)
-		require.ErrorContains(t, err, "spec.roles[0].spec.leaderWorkerTemplate.subGroupPolicy.subGroupSize")
-	})
-
-	t.Run("create accepts a cpu leader with tpu workers when size is leader-extra", func(t *testing.T) {
-		_, err := webhook.ValidateCreate(ctx, build(5, 2, false, true))
-		require.NoError(t, err)
-	})
-
-	t.Run("image change keeps a legacy divergent role", func(t *testing.T) {
-		oldObj := build(4, 2, false, true)
-		updated := build(4, 2, false, true)
-		updated.Spec.Roles[0].Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers[0].Image = "other-image"
-		_, err := webhook.ValidateUpdate(ctx, oldObj, updated)
-		require.NoError(t, err)
-	})
-
-	t.Run("a valid role cannot be updated into a divergent partition", func(t *testing.T) {
-		oldObj := build(5, 2, false, true)
-		updated := build(4, 2, false, true)
-		_, err := webhook.ValidateUpdate(ctx, oldObj, updated)
-		require.ErrorContains(t, err, divergeDetail)
-	})
 }

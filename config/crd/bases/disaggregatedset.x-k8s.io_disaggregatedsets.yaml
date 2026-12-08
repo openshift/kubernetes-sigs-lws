@@ -19059,63 +19059,6 @@ spec:
                           required:
                           - subdomainPolicy
                           type: object
-                        placementPolicy:
-                          description: |-
-                            placementPolicy defines the topology placement of each group and, in
-                            subGroup, of each subgroup. It replaces the
-                            leaderworkerset.sigs.k8s.io/exclusive-topology and
-                            leaderworkerset.sigs.k8s.io/subgroup-exclusive-topology annotations, and
-                            setting a level in both with different values is rejected. Changing the
-                            effective placement creates a new revision.
-                          properties:
-                            subGroup:
-                              description: |-
-                                subGroup defines the topology placement of each subgroup within a group.
-                                It requires leaderWorkerTemplate.subGroupPolicy.
-                              properties:
-                                topology:
-                                  description: |-
-                                    topology is the node label key that defines the topology domain of a
-                                    subgroup. Required when type is ExclusiveTopology.
-                                  type: string
-                                type:
-                                  default: None
-                                  description: type selects the subgroup level placement
-                                    guarantee. Defaults to None.
-                                  enum:
-                                  - None
-                                  - ExclusiveTopology
-                                  type: string
-                              type: object
-                              x-kubernetes-validations:
-                              - message: topology is required when type is ExclusiveTopology
-                                rule: self.type != 'ExclusiveTopology' || (has(self.topology)
-                                  && size(self.topology) > 0)
-                              - message: topology must be empty when type is None
-                                rule: self.type == 'ExclusiveTopology' || !has(self.topology)
-                                  || size(self.topology) == 0
-                            topology:
-                              description: |-
-                                topology is the node label key that defines the topology domain of a
-                                group, for example a rack, a block or a zone. Required when type is
-                                ExclusiveTopology.
-                              type: string
-                            type:
-                              default: None
-                              description: type selects the group level placement
-                                guarantee. Defaults to None.
-                              enum:
-                              - None
-                              - ExclusiveTopology
-                              type: string
-                          type: object
-                          x-kubernetes-validations:
-                          - message: topology is required when type is ExclusiveTopology
-                            rule: self.type != 'ExclusiveTopology' || (has(self.topology)
-                              && size(self.topology) > 0)
-                          - message: topology must be empty when type is None
-                            rule: self.type == 'ExclusiveTopology' || !has(self.topology)
-                              || size(self.topology) == 0
                         podTerminationPolicy:
                           default: Sequential
                           description: |-
@@ -19166,7 +19109,8 @@ spec:
                                   description: |-
                                     maxSurge is the maximum number of replicas that can be scheduled above the original number of
                                     replicas.
-                                    Value can be an absolute number (ex: 5) or a percentage of desired spec.replicas (ex: 10%).
+                                    Value can be an absolute number (ex: 5) or a percentage of total replicas at
+                                    the start of the update (ex: 10%).
                                     Absolute number is calculated from percentage by rounding up.
                                     By default, a value of 0 is used.
                                     Example: when this is set to 30%, the new replicas can be scaled up by 30%
@@ -19182,7 +19126,7 @@ spec:
                                   default: 1
                                   description: |-
                                     maxUnavailable is the maximum number of replicas that can be unavailable during the update.
-                                    Value can be an absolute number (ex: 5) or a percentage of desired spec.replicas (ex: 10%).
+                                    Value can be an absolute number (ex: 5) or a percentage of total replicas at the start of update (ex: 10%).
                                     Absolute number is calculated from percentage by rounding down.
                                     This can not be 0 if MaxSurge is 0.
                                     By default, a fixed value of 1 is used.
@@ -19191,16 +19135,6 @@ spec:
                                     can be scaled down further, followed by scaling up the new replicas, ensuring
                                     that at least 70% of original number of replicas are available at all times
                                     during the update.
-                                    During a combined template update and scale-up (or a scale-up during an active
-                                    rollout), the controller paces disruption against
-                                    max(0, min(baselineReplicas, spec.replicas) - maxUnavailable). Here
-                                    baselineReplicas is the non-surge replica count from before the rollout. For
-                                    this floor, a percentage maxUnavailable resolves against
-                                    min(baselineReplicas, spec.replicas). Pending additions do not consume the
-                                    disruption budget of existing groups, while Ready additions and surge groups
-                                    grant replacement credit. A superseding template update raises
-                                    baselineReplicas to the count of Ready groups (up to spec.replicas) to protect
-                                    Ready additions.
                                   x-kubernetes-int-or-string: true
                                 partition:
                                   default: 0
@@ -19669,9 +19603,8 @@ spec:
                 x-kubernetes-list-type: map
               scalingPolicy:
                 description: |-
-                  ScalingPolicy controls scale-up and scale-down during rolling updates.
-                  Omit it to use Deferred for both directions: readiness-paced growth and
-                  target reductions after old revisions drain.
+                  ScalingPolicy controls scale-down during rolling updates. Omit it to
+                  preserve the default Deferred behavior.
                 properties:
                   scaleDownDuringRollout:
                     default: Deferred
@@ -19680,45 +19613,10 @@ spec:
                       Deferred waits until old revisions finish draining. Immediate considers
                       reductions during the rollout, preferring safe old-revision drains.
                       Both policies allow scale-up and old-revision drains within rollout bounds.
-                      Deferred uses max(initial old replicas, effective desired) + maxSurge as
-                      the surge ceiling. External roles retain at least the target's current Spec
-                      as effective desired while old replicas of that role remain.
-                      Immediate uses desired + maxSurge as the surge ceiling and may shrink
-                      target replicas when old revisions must remain. Under both policies,
-                      reductions of roles still present preserve max(0, effective desired -
-                      maxUnavailable) Ready replicas, or avoid worsening an existing shortfall.
-                      Renamed-role surplus recovery uses the same availability and scheduled-startup
-                      protection as other target reductions. These safeguards may delay
-                      reductions: Immediate does not mean instant deletion.
                     enum:
                     - Deferred
                     - Immediate
                     type: string
-                  scaleUpDuringRollout:
-                    default: Deferred
-                    description: |-
-                      ScaleUpDuringRollout controls target growth while old revisions remain.
-                      Deferred preserves readiness-paced growth, without waiting for the entire
-                      rollout to finish. Immediate also tops up target replicas to desired minus
-                      replicas requested from all old revisions of the same role. Loading groups
-                      count, so readiness loss alone does not trigger extra growth.
-                      Old-revision retirement checks are unchanged.
-                      Renamed-role replacement limits still apply.
-                    enum:
-                    - Deferred
-                    - Immediate
-                    type: string
-                  subRoleScaleDelaySeconds:
-                    default: 2
-                    description: |-
-                      SubRoleScaleDelaySeconds batches scale updates within a fixed window for LWS
-                      pools with multiple sub-roles and at least one External scaler. Defaults to 2
-                      seconds (range 0 to 60); zero disables it. Scaling from zero and rollouts bypass
-                      the delay. Controller restarts reset the window.
-                    format: int32
-                    maximum: 60
-                    minimum: 0
-                    type: integer
                 type: object
               slices:
                 default: 1
@@ -19826,14 +19724,6 @@ spec:
                   description: RoleStatus defines the observed state of a single parent
                     role.
                   properties:
-                    availableReplicas:
-                      description: |-
-                        AvailableReplicas counts the Ready replicas that can serve requests: those
-                        in a revision of a slice in which every role that revision requires has
-                        at least one Ready replica. A Ready Prefill cannot serve without a Ready
-                        Decode of the same revision and slice. It never exceeds ReadyReplicas.
-                      format: int32
-                      type: integer
                     desiredReplicas:
                       description: |-
                         DesiredReplicas is the number of replicas the controller is driving this role
@@ -19842,16 +19732,6 @@ spec:
                         role reports the sum of its sub-role targets. It is unset while any of those
                         targets is unknown, for example before the scaler exists, so it is never
                         mistaken for a requested zero. The Available condition is judged against it.
-                      format: int32
-                      type: integer
-                    minAvailableReplicas:
-                      description: |-
-                        MinAvailableReplicas is the availability floor of this role, totalled
-                        across slices: in each slice, desiredReplicas minus its resolved
-                        maxUnavailable, and never below zero. A partitioned role reports the sum
-                        of its sub-role floors. It is unset while any of those targets is unknown.
-                        The MinimumReplicasAvailable condition is judged against it. During a
-                        Deferred rollout the controller may protect more Ready replicas than this.
                       format: int32
                       type: integer
                     name:
@@ -19877,27 +19757,12 @@ spec:
                         description: SubRoleStatus defines the observed state of a
                           sub-role within its parent.
                         properties:
-                          availableReplicas:
-                            description: |-
-                              AvailableReplicas counts the Ready groups that can serve requests: those
-                              in a revision of a slice in which every role that revision requires has
-                              at least one Ready group. It never exceeds ReadyReplicas.
-                            format: int32
-                            type: integer
                           desiredReplicas:
                             description: |-
                               DesiredReplicas is the number of replica groups the controller is driving
                               this sub-role toward, totalled across slices: its replicas, or the target of
                               its DisaggregatedSetRoleScaler when its scaling mode is External. It is unset
                               while that target is unknown.
-                            format: int32
-                            type: integer
-                          minAvailableReplicas:
-                            description: |-
-                              MinAvailableReplicas is the availability floor of this sub-role, totalled
-                              across slices: in each slice, desiredReplicas minus its resolved
-                              maxUnavailable, and never below zero. It is unset while desiredReplicas is
-                              unknown. The MinimumReplicasAvailable condition is judged against it.
                             format: int32
                             type: integer
                           name:

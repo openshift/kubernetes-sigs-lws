@@ -18,10 +18,8 @@ package main
 
 import (
 	"crypto/tls"
-	"errors"
 	"flag"
 	"fmt"
-	"net/http"
 	"os"
 	"time"
 
@@ -47,12 +45,10 @@ import (
 	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 	"sigs.k8s.io/lws/pkg/cert"
-	"sigs.k8s.io/lws/pkg/computedomain"
 	"sigs.k8s.io/lws/pkg/config"
 	"sigs.k8s.io/lws/pkg/controllers"
 	disaggregatedsetcontroller "sigs.k8s.io/lws/pkg/controllers/disaggregatedset"
-	"sigs.k8s.io/lws/pkg/features"
-	"sigs.k8s.io/lws/pkg/metrics"
+	_ "sigs.k8s.io/lws/pkg/features"
 	"sigs.k8s.io/lws/pkg/schedulerprovider"
 	"sigs.k8s.io/lws/pkg/utils"
 	"sigs.k8s.io/lws/pkg/utils/useragent"
@@ -78,7 +74,6 @@ func init() {
 	utilruntime.Must(volcanov1beta1.AddToScheme(scheme))
 	utilruntime.Must(schedulingv1alpha3.AddToScheme(scheme))
 	utilruntime.Must(schedulingv1beta1.AddToScheme(scheme))
-	utilruntime.Must(computedomain.AddToScheme(scheme))
 	//+kubebuilder:scaffold:scheme
 }
 
@@ -179,9 +174,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	enableWebhooks := os.Getenv("ENABLE_WEBHOOKS") != "false"
 	certsReady := make(chan struct{})
-	if enableWebhooks && cfg.InternalCertManagement != nil && *cfg.InternalCertManagement.Enable {
+	if cfg.InternalCertManagement != nil && *cfg.InternalCertManagement.Enable {
 		if err = cert.CertsManager(mgr, options.LeaderElectionNamespace, *cfg.InternalCertManagement.WebhookServiceName, *cfg.InternalCertManagement.WebhookSecretName, cfg.Webhook.CertDir, certsReady); err != nil {
 			setupLog.Error(err, "unable to setup cert rotation")
 			os.Exit(1)
@@ -192,7 +186,6 @@ func main() {
 
 	if err := controllers.SetupIndexes(mgr.GetFieldIndexer()); err != nil {
 		setupLog.Error(err, "unable to setup indexes")
-		os.Exit(1)
 	}
 	if cfg.GangSchedulingManagement != nil &&
 		cfg.GangSchedulingManagement.SchedulerProvider != nil &&
@@ -202,38 +195,13 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	if features.Enabled(features.AutoComputeDomain) {
-		if err := computedomain.SetupIndexes(mgr.GetFieldIndexer()); err != nil {
-			setupLog.Error(err, "unable to setup ComputeDomain field indexes")
-			os.Exit(1)
-		}
-	}
 
-	// The LWS metrics are served next to the controller-runtime ones.
-	metrics.Register()
+	// Cert won't be ready until manager starts, so start a goroutine here which
+	// will block until the cert is ready before setting up the controllers.
+	// Controllers who register after manager starts will start directly.
+	go setupControllers(mgr, certsReady, cfg)
 
-	// Register controllers before starting the manager so an elected leader does
-	// not hold the lease without running reconcilers while waiting for its local
-	// webhook certificate volume mount to project.
-	sp, providerType, err := setupControllers(mgr, cfg)
-	if err != nil {
-		setupLog.Error(err, "unable to setup controllers")
-		os.Exit(1)
-	}
-
-	webhooksReady := make(chan struct{})
-	if enableWebhooks {
-		// Cert won't be ready until manager starts, so start a goroutine here which
-		// will block until the cert is ready before setting up the webhooks.
-		go func() {
-			if err := setupWebhooks(mgr, certsReady, webhooksReady, sp, providerType); err != nil {
-				setupLog.Error(err, "unable to setup webhooks")
-				os.Exit(1)
-			}
-		}()
-	}
-
-	setupHealthzAndReadyzCheck(mgr, webhooksReady, enableWebhooks)
+	setupHealthzAndReadyzCheck(mgr)
 	setupLog.Info("starting manager")
 
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
@@ -242,8 +210,13 @@ func main() {
 	}
 
 }
+func setupControllers(mgr ctrl.Manager, certsReady chan struct{}, cfg configapi.Configuration) {
+	// The controllers won't work until the webhooks are operating,
+	// and the webhook won't work until the certs are all in places.
+	setupLog.Info("waiting for the cert generation to complete")
+	<-certsReady
+	setupLog.Info("certs ready")
 
-func setupControllers(mgr ctrl.Manager, cfg configapi.Configuration) (schedulerprovider.SchedulerProvider, schedulerprovider.ProviderType, error) {
 	// Set up scheduler provider before controllers and webhooks so every
 	// component observes the same provider.
 	var (
@@ -251,22 +224,14 @@ func setupControllers(mgr ctrl.Manager, cfg configapi.Configuration) (schedulerp
 		sp           schedulerprovider.SchedulerProvider
 		providerType schedulerprovider.ProviderType
 	)
-	if cfg.GangSchedulingManagement != nil && cfg.GangSchedulingManagement.SchedulerProvider != nil {
+	if cfg.GangSchedulingManagement != nil {
 		providerType = schedulerprovider.ProviderType(*cfg.GangSchedulingManagement.SchedulerProvider)
 		sp, err = schedulerprovider.NewSchedulerProvider(providerType, mgr.GetClient())
 		if err != nil {
-			return nil, "", fmt.Errorf("creating scheduler provider %q: %w", providerType, err)
+			setupLog.Error(err, "unable to create scheduler provider", "provider", providerType)
+			os.Exit(1)
 		}
 		setupLog.Info("Gang scheduling enabled", "provider", providerType)
-	}
-	if features.Enabled(features.AutoComputeDomain) {
-		if err := computedomain.VerifyAPI(mgr.GetRESTMapper()); err != nil {
-			return nil, "", fmt.Errorf("AutoComputeDomain feature gate requires the NVIDIA ComputeDomain CRD: %w", err)
-		}
-		if err := computedomain.NewReconciler(mgr.GetClient()).SetupWithManager(mgr); err != nil {
-			return nil, "", fmt.Errorf("creating ComputeDomain controller: %w", err)
-		}
-		setupLog.Info("AutoComputeDomain management enabled")
 	}
 
 	lwsController := controllers.NewLeaderWorkerSetReconciler(
@@ -276,65 +241,52 @@ func setupControllers(mgr ctrl.Manager, cfg configapi.Configuration) (schedulerp
 		sp,
 	)
 	if err := lwsController.SetupWithManager(mgr); err != nil {
-		return nil, "", fmt.Errorf("creating LeaderWorkerSet controller: %w", err)
+		setupLog.Error(err, "unable to create controller", "controller", "LeaderWorkerSet")
+		os.Exit(1)
 	}
 	// Set up DisaggregatedSet controller
-	disaggregatedSetController := disaggregatedsetcontroller.NewDisaggregatedSetReconciler(
-		mgr.GetClient(), mgr.GetScheme(), mgr.GetEventRecorder("disaggregatedset"),
-	)
-	if err := disaggregatedSetController.SetupWithManager(mgr); err != nil {
-		return nil, "", fmt.Errorf("creating DisaggregatedSet controller: %w", err)
+	if err := (&disaggregatedsetcontroller.DisaggregatedSetReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+		Record: mgr.GetEventRecorder("disaggregatedset"),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "DisaggregatedSet")
+		os.Exit(1)
 	}
 	// Set up pod reconciler.
 	podController := controllers.NewPodReconciler(mgr.GetClient(), mgr.GetScheme(), mgr.GetEventRecorder("leaderworkerset"), sp)
 	if err := podController.SetupWithManager(mgr); err != nil {
-		return nil, "", fmt.Errorf("creating Pod controller: %w", err)
+		setupLog.Error(err, "unable to create controller", "controller", "Pod")
+		os.Exit(1)
+	}
+	// Set up webhooks
+	if os.Getenv("ENABLE_WEBHOOKS") != "false" {
+		if err := webhooks.SetupLeaderWorkerSetWebhook(mgr, webhooks.LeaderWorkerSetWebhook{
+			SchedulerProvider: providerType,
+		}); err != nil {
+			setupLog.Error(err, "unable to create leaderworkerset webhook", "webhook", "LeaderWorkerSet")
+			os.Exit(1)
+		}
+		pw := webhooks.NewPodWebhook(sp)
+		if err := pw.Setup(mgr); err != nil {
+			setupLog.Error(err, "unable to create pod webhook", "webhook", "LeaderWorkerSet")
+			os.Exit(1)
+		}
+		if err := disaggregatedsetwebhook.SetupDisaggregatedSetWebhook(mgr); err != nil {
+			setupLog.Error(err, "unable to create disaggregatedset webhook", "webhook", "DisaggregatedSet")
+			os.Exit(1)
+		}
 	}
 	//+kubebuilder:scaffold:builder
-	return sp, providerType, nil
 }
 
-func setupWebhooks(mgr ctrl.Manager, certsReady <-chan struct{}, webhooksReady chan<- struct{}, sp schedulerprovider.SchedulerProvider, providerType schedulerprovider.ProviderType) error {
-	setupLog.Info("waiting for the cert generation to complete")
-	<-certsReady
-	setupLog.Info("certs ready")
-
-	if err := webhooks.SetupLeaderWorkerSetWebhook(mgr, webhooks.LeaderWorkerSetWebhook{
-		SchedulerProvider: providerType,
-	}); err != nil {
-		return fmt.Errorf("creating LeaderWorkerSet webhook: %w", err)
-	}
-	pw := webhooks.NewPodWebhook(sp)
-	if err := pw.Setup(mgr); err != nil {
-		return fmt.Errorf("creating Pod webhook: %w", err)
-	}
-	if err := disaggregatedsetwebhook.SetupDisaggregatedSetWebhook(mgr); err != nil {
-		return fmt.Errorf("creating DisaggregatedSet webhook: %w", err)
-	}
-	close(webhooksReady)
-	return nil
-}
-
-func setupHealthzAndReadyzCheck(mgr ctrl.Manager, webhooksReady <-chan struct{}, enableWebhooks bool) {
+func setupHealthzAndReadyzCheck(mgr ctrl.Manager) {
 	defer setupLog.Info("both healthz and readyz check are finished and configured")
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "unable to set up health check")
 		os.Exit(1)
 	}
-	readyz := healthz.Ping
-	if enableWebhooks {
-		// The first GetWebhookServer call starts the webhook server, so the
-		// check waits until setupWebhooks has registered the webhooks.
-		readyz = func(req *http.Request) error {
-			select {
-			case <-webhooksReady:
-				return mgr.GetWebhookServer().StartedChecker()(req)
-			default:
-				return errors.New("webhooks are not registered yet")
-			}
-		}
-	}
-	if err := mgr.AddReadyzCheck("readyz", readyz); err != nil {
+	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
 		setupLog.Error(err, "unable to set up ready check")
 		os.Exit(1)
 	}
@@ -382,7 +334,7 @@ func apply(configFile string,
 		options.LeaderElectionID = leaderElectionID
 	}
 
-	// Parse TLS options from the configuration.
+	// 1. LWS Pattern: Parse the TLS config first
 	var parsedTLSConfig *config.TLS
 	if cfg.TLS != nil { // Note: cfg.TLS, not cfg.Webhook.TLS
 		var err error
@@ -403,7 +355,7 @@ func apply(configFile string,
 
 	serverTLSOpts := []func(*tls.Config){disableHTTP2}
 
-	// Append TLS options parsed from the configuration.
+	// 3. LWS Pattern: Build and apply parsed TLS configuration from config
 	if parsedTLSConfig != nil {
 		tlsOpts := config.BuildTLSOptions(parsedTLSConfig)
 		serverTLSOpts = append(serverTLSOpts, tlsOpts...)
@@ -426,10 +378,12 @@ func apply(configFile string,
 
 	options.Metrics = metricsServerOptions
 	options.LeaderElectionNamespace = namespace
-	if err := controllers.ConfigureCacheOptions(&options.Cache); err != nil {
-		return options, cfg, fmt.Errorf("unable to configure manager cache options: %w", err)
-	}
 
+	//// 5. Inject into Webhook Server
+	//options.WebhookServer = webhook.NewServer(webhook.Options{
+	//	TLSOpts: serverTLSOpts,
+	//	CertDir: cfg.Webhook.CertDir,
+	//})
 	config.AddWebhookSettingsTo(&options, &cfg, serverTLSOpts)
 
 	setupLog.Info("Successfully loaded configuration", "config", cfgStr)

@@ -68,62 +68,31 @@ var _ = ginkgo.Describe("disaggregatedset policy validation", func() {
 		return disagg
 	}
 
-	policy := func(up, down disaggregatedset.RolloutScalingPolicy) *disaggregatedset.DisaggregatedSetScalingPolicy {
-		return &disaggregatedset.DisaggregatedSetScalingPolicy{ScaleUpDuringRollout: up, ScaleDownDuringRollout: down}
-	}
-	ginkgo.DescribeTable("rollout scaling policy defaulting and validation",
-		func(input, want *disaggregatedset.DisaggregatedSetScalingPolicy, invalidField string) {
+	ginkgo.DescribeTable("rollout scale-down policy defaulting and validation",
+		func(policy *disaggregatedset.DisaggregatedSetScalingPolicy, want disaggregatedset.RolloutScaleDownPolicy, valid bool) {
 			disagg := buildDisaggregatedSet().Obj()
-			disagg.Spec.ScalingPolicy = input
+			disagg.Spec.ScalingPolicy = policy
 			err := k8sClient.Create(ctx, disagg)
-			if invalidField != "" {
+			if !valid {
 				gomega.Expect(apierrors.IsInvalid(err)).To(gomega.BeTrue())
-				gomega.Expect(err.Error()).To(gomega.ContainSubstring(invalidField))
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("scaleDownDuringRollout"))
 				return
 			}
 			gomega.Expect(err).To(gomega.Succeed())
 			var fetched disaggregatedset.DisaggregatedSet
 			gomega.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: disagg.Name, Namespace: ns.Name}, &fetched)).To(gomega.Succeed())
-			if want != nil {
-				want = want.DeepCopy()
-				want.SubRoleScaleDelaySeconds = ptr.To[int32](2)
-			}
-			gomega.Expect(fetched.Spec.ScalingPolicy).To(gomega.Equal(want))
-		},
-		ginkgo.Entry("omitted policy", nil, nil, ""),
-		ginkgo.Entry("empty policy defaults both fields", policy("", ""), policy("Deferred", "Deferred"), ""),
-		ginkgo.Entry("scale-up only defaults scale-down", policy("Immediate", ""), policy("Immediate", "Deferred"), ""),
-		ginkgo.Entry("scale-down only defaults scale-up", policy("", "Immediate"), policy("Deferred", "Immediate"), ""),
-		ginkgo.Entry("Deferred and Deferred", policy("Deferred", "Deferred"), policy("Deferred", "Deferred"), ""),
-		ginkgo.Entry("Deferred and Immediate", policy("Deferred", "Immediate"), policy("Deferred", "Immediate"), ""),
-		ginkgo.Entry("Immediate and Deferred", policy("Immediate", "Deferred"), policy("Immediate", "Deferred"), ""),
-		ginkgo.Entry("Immediate and Immediate", policy("Immediate", "Immediate"), policy("Immediate", "Immediate"), ""),
-		ginkgo.Entry("invalid scale-up policy", policy("invalid", "Deferred"), nil, "scaleUpDuringRollout"),
-		ginkgo.Entry("invalid scale-down policy", policy("Deferred", "invalid"), nil, "scaleDownDuringRollout"),
-	)
-
-	ginkgo.DescribeTable("sub-role scale delay validation",
-		func(seconds *int32, valid bool) {
-			disagg := buildDisaggregatedSet().Obj()
-			disagg.Spec.ScalingPolicy = &disaggregatedset.DisaggregatedSetScalingPolicy{SubRoleScaleDelaySeconds: seconds}
-			err := k8sClient.Create(ctx, disagg)
-			if !valid {
-				gomega.Expect(apierrors.IsInvalid(err)).To(gomega.BeTrue())
-				gomega.Expect(err.Error()).To(gomega.ContainSubstring("subRoleScaleDelaySeconds"))
+			if policy == nil {
+				gomega.Expect(fetched.Spec.ScalingPolicy).To(gomega.BeNil())
 				return
 			}
-			gomega.Expect(err).To(gomega.Succeed())
-			gomega.Expect(disagg.Spec.ScalingPolicy.SubRoleScaleDelaySeconds).To(gomega.Equal(seconds))
-			disagg.Spec.ScalingPolicy.SubRoleScaleDelaySeconds = nil
-			gomega.Expect(k8sClient.Update(ctx, disagg)).To(gomega.Succeed())
-			gomega.Expect(disagg.Spec.ScalingPolicy.SubRoleScaleDelaySeconds).To(gomega.Equal(ptr.To[int32](2)))
-			disagg.Spec.ScalingPolicy.SubRoleScaleDelaySeconds = ptr.To[int32](61)
-			gomega.Expect(apierrors.IsInvalid(k8sClient.Update(ctx, disagg))).To(gomega.BeTrue())
+			gomega.Expect(fetched.Spec.ScalingPolicy).NotTo(gomega.BeNil())
+			gomega.Expect(fetched.Spec.ScalingPolicy.ScaleDownDuringRollout).To(gomega.Equal(want))
 		},
-		ginkgo.Entry("disabled", ptr.To[int32](0), true),
-		ginkgo.Entry("maximum", ptr.To[int32](60), true),
-		ginkgo.Entry("negative", ptr.To[int32](-1), false),
-		ginkgo.Entry("above maximum", ptr.To[int32](61), false),
+		ginkgo.Entry("omitted policy", nil, disaggregatedset.RolloutScaleDownPolicy(""), true),
+		ginkgo.Entry("empty policy defaults to Deferred", &disaggregatedset.DisaggregatedSetScalingPolicy{}, disaggregatedset.RolloutScaleDownDeferred, true),
+		ginkgo.Entry("explicit Deferred", &disaggregatedset.DisaggregatedSetScalingPolicy{ScaleDownDuringRollout: disaggregatedset.RolloutScaleDownDeferred}, disaggregatedset.RolloutScaleDownDeferred, true),
+		ginkgo.Entry("explicit Immediate", &disaggregatedset.DisaggregatedSetScalingPolicy{ScaleDownDuringRollout: disaggregatedset.RolloutScaleDownImmediate}, disaggregatedset.RolloutScaleDownImmediate, true),
+		ginkgo.Entry("invalid policy", &disaggregatedset.DisaggregatedSetScalingPolicy{ScaleDownDuringRollout: "invalid"}, disaggregatedset.RolloutScaleDownPolicy(""), false),
 	)
 
 	type testValidationCase struct {
@@ -181,28 +150,6 @@ var _ = ginkgo.Describe("disaggregatedset policy validation", func() {
 					Obj()
 			},
 			expectedError: leaderworkerset.SubGroupExclusiveKeyAnnotationKey,
-		}),
-		ginkgo.Entry("policy combined with exclusive-topology on a different topology key is rejected", &testValidationCase{
-			makeDisaggregatedSet: func() *disaggregatedset.DisaggregatedSet {
-				return buildDisaggregatedSet().
-					WithPlacementPolicy(disaggregatedset.PlacementExclusiveSlice, "topology.kubernetes.io/rack").
-					WithRoleAnnotation("prefill", leaderworkerset.ExclusiveKeyAnnotationKey, "kubernetes.io/hostname").
-					Obj()
-			},
-			expectedError: leaderworkerset.ExclusiveKeyAnnotationKey,
-		}),
-		ginkgo.Entry("policy combined with a role spec.placementPolicy on a different topology key is rejected", &testValidationCase{
-			makeDisaggregatedSet: func() *disaggregatedset.DisaggregatedSet {
-				disagg := buildDisaggregatedSet().
-					WithPlacementPolicy(disaggregatedset.PlacementExclusiveSlice, "topology.kubernetes.io/rack").
-					Obj()
-				disagg.Spec.Roles[0].Spec.PlacementPolicy = &leaderworkerset.PlacementPolicy{
-					Type:     leaderworkerset.PlacementExclusiveTopology,
-					Topology: "kubernetes.io/hostname",
-				}
-				return disagg
-			},
-			expectedError: "spec.roles[0].spec.placementPolicy.type",
 		}),
 	)
 
@@ -271,48 +218,6 @@ var _ = ginkgo.Describe("disaggregatedset zero-replica rollout validation", func
 		gomega.Expect(err).To(gomega.HaveOccurred())
 		gomega.Expect(err.Error()).To(gomega.ContainSubstring("maxUnavailable"))
 	})
-})
-
-var _ = ginkgo.Describe("disaggregatedset External role rollout budgets", func() {
-	ginkgo.DescribeTable("validates budgets of roles with defaulted replicas",
-		func(external bool, maxUnavailable intstr.IntOrString, wantError string) {
-			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "test-ns-"}}
-			gomega.Expect(k8sClient.Create(ctx, ns)).To(gomega.Succeed())
-
-			disagg := wrappers.BuildDisaggregatedSet("external-budgets", ns.Name).
-				WithRole("prefill", 1, "nginx:1.14.2").
-				WithRole("decode", 1, "nginx:1.14.2").Obj()
-			for i := range disagg.Spec.Roles {
-				role := &disagg.Spec.Roles[i]
-				role.Spec.Replicas = nil
-				role.Spec.RolloutStrategy = leaderworkerset.RolloutStrategy{
-					Type: leaderworkerset.RollingUpdateStrategyType,
-					RollingUpdateConfiguration: &leaderworkerset.RollingUpdateConfiguration{
-						MaxSurge:       intstr.FromInt32(0),
-						MaxUnavailable: maxUnavailable,
-					},
-				}
-				role.Spec.StartupPolicy = leaderworkerset.LeaderCreatedStartupPolicy
-				if external {
-					role.Scaling = &disaggregatedset.RoleScaling{Mode: disaggregatedset.RoleScalingExternal}
-				}
-			}
-
-			err := k8sClient.Create(ctx, disagg)
-			if wantError != "" {
-				gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring(wantError)))
-				return
-			}
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(disagg), disagg)).To(gomega.Succeed())
-			for _, role := range disagg.Spec.Roles {
-				gomega.Expect(role.Spec.Replicas).To(gomega.Equal(ptr.To[int32](1)), role.Name)
-			}
-		},
-		ginkgo.Entry("accepts an External percentage that rounds to zero at the default replicas", true, intstr.FromString("25%"), ""),
-		ginkgo.Entry("rejects an External pair that is zero at every size", true, intstr.FromString("0%"), "rollingUpdateConfiguration.maxUnavailable"),
-		ginkgo.Entry("rejects a Static percentage that rounds to zero at the default replicas", false, intstr.FromString("25%"), "rollingUpdateConfiguration.maxUnavailable"),
-	)
 })
 
 var _ = ginkgo.Describe("disaggregatedset group identity", func() {
@@ -857,7 +762,11 @@ var _ = ginkgo.Describe("DisaggregatedSet legacy admission compatibility", func(
 		}
 		gomega.Expect(k8sClient.Create(ctx, ds)).To(gomega.Succeed())
 		recorder := events.NewFakeRecorder(100)
-		reconciler := disaggregatedsetcontroller.NewDisaggregatedSetReconciler(k8sClient, k8sClient.Scheme(), recorder)
+		manager := disaggregatedsetcontroller.NewLeaderWorkerSetManager(k8sClient)
+		reconciler := &disaggregatedsetcontroller.DisaggregatedSetReconciler{
+			Client: k8sClient, Scheme: k8sClient.Scheme(), Record: recorder,
+			LWSManager: manager, ScalerManager: disaggregatedsetcontroller.NewScalerManager(k8sClient, recorder),
+		}
 		request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)}
 		result, err := reconciler.Reconcile(ctx, request)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
