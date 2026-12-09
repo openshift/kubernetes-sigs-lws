@@ -96,13 +96,13 @@ var _ = Describe("Scaling During a Rolling Update", func() {
 
 		By("releasing readiness, including later batches, and reaching the exact latest target")
 		Eventually(func(g Gomega) {
-			pods, err := kubectl.Get("pods").Label("disaggregatedset.x-k8s.io/name", name).
+			pods, err := kubectl.Pods(name).
 				Label("scaling-test-version", "target").FieldSelector("status.phase=Running").Output("name").RunQuiet()
 			g.Expect(err).NotTo(HaveOccurred())
 			for _, pod := range strings.Fields(pods) {
 				// A terminating group may disappear between list and exec. Retrying
 				// the final state handles that race without changing the template.
-				_, _ = utils.Run(exec.Command("kubectl", "exec", pod, "--", "touch", "/tmp/ready"))
+				_, _ = utils.Run(exec.Command("kubectl", "exec", "-n", "default", pod, "--", "touch", "/tmp/ready"))
 			}
 			obs, err := getCurrentRolloutObservation(name, oldRevision)
 			g.Expect(err).NotTo(HaveOccurred())
