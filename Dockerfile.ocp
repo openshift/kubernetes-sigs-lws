@@ -11,9 +11,10 @@ WORKDIR /workspace
 COPY . .
 
 ENV GOEXPERIMENT=strictfipsruntime
-ENV GOFLAGS="-tags=strictfipsruntime -mod=vendor -a"
+ENV GOFIPS140=v1.26.0
+ENV GOFLAGS="-tags=strictfipsruntime,no_openssl -mod=vendor -a"
 
-RUN make -f Makefile-ocp.mk build-ocp GO_BUILD_ENV='CGO_ENABLED=1 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH}'
+RUN make -f Makefile-ocp.mk build-ocp GO_BUILD_ENV='CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH}'
 
 FROM --platform=$TARGETPLATFORM ${BASE_IMAGE}
 WORKDIR /
