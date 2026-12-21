@@ -353,7 +353,8 @@ func TestInjectPodClaimsCPULeaderGPUWorker(t *testing.T) {
 	if err := InjectPodClaims(worker); err != nil {
 		t.Fatalf("InjectPodClaims on GPU worker failed: %v", err)
 	}
-	if !PodHasComputeDomainClaim(worker) || *worker.Spec.ResourceClaims[0].ResourceClaimTemplateName != cdName {
+	claims := worker.Spec.ResourceClaims
+	if len(claims) == 0 || claims[0].Name != ChannelClaimName || claims[0].ResourceClaimTemplateName == nil || *claims[0].ResourceClaimTemplateName != cdName {
 		t.Fatalf("worker did not receive matching ComputeDomain claim: %+v", worker.Spec.ResourceClaims)
 	}
 }
@@ -873,14 +874,14 @@ func TestComputeDomainEdgeCasesAndHelpers(t *testing.T) {
 	if err := c.Create(ctx, drainingSlicePod); err != nil {
 		t.Fatalf("create drainingSlicePod: %v", err)
 	}
-	if err := CleanupDisaggregatedSetComputeDomains(ctx, c, ds, []*leaderworkersetv1.LeaderWorkerSet{drainingChild}, 1, "newrev"); err != nil {
+	if err := CleanupDisaggregatedSetComputeDomains(ctx, c, ds, []*leaderworkersetv1.LeaderWorkerSet{drainingChild}, []bool{true}, "newrev"); err != nil {
 		t.Fatalf("CleanupDisaggregatedSetComputeDomains with draining child: %v", err)
 	}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: oldSliceName}, &ComputeDomain{}); err != nil {
 		t.Fatalf("expected draining revision ComputeDomain to be retained: %v", err)
 	}
 	// Even after child LWSs are gone, oldSliceName must NOT be marked for deletion while drainingSlicePod still exists.
-	if err := CleanupDisaggregatedSetComputeDomains(ctx, c, ds, nil, 1, "newrev"); err != nil {
+	if err := CleanupDisaggregatedSetComputeDomains(ctx, c, ds, nil, []bool{true}, "newrev"); err != nil {
 		t.Fatalf("CleanupDisaggregatedSetComputeDomains while pod still terminating: %v", err)
 	}
 	stillReferenced := &ComputeDomain{}
@@ -894,7 +895,7 @@ func TestComputeDomainEdgeCasesAndHelpers(t *testing.T) {
 	if err := c.Delete(ctx, drainingSlicePod); err != nil {
 		t.Fatalf("delete drainingSlicePod: %v", err)
 	}
-	if err := CleanupDisaggregatedSetComputeDomains(ctx, c, ds, nil, 1, "newrev"); err != nil {
+	if err := CleanupDisaggregatedSetComputeDomains(ctx, c, ds, nil, []bool{true}, "newrev"); err != nil {
 		t.Fatalf("CleanupDisaggregatedSetComputeDomains after pod deletion: %v", err)
 	}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: oldSliceName}, &ComputeDomain{}); !apierrors.IsNotFound(err) {
@@ -904,6 +905,20 @@ func TestComputeDomainEdgeCasesAndHelpers(t *testing.T) {
 	current := &ComputeDomain{}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: newSliceName}, current); err != nil || !current.DeletionTimestamp.IsZero() {
 		t.Fatalf("expected current revision ComputeDomain to be kept, err=%v", err)
+	}
+	// A stray unreferenced current-revision ComputeDomain on a waiting (non-admitted) slice is cleaned up.
+	if err := EnsureSliceComputeDomain(ctx, c, ds, 1, "newrev", false); err != nil {
+		t.Fatalf("EnsureSliceComputeDomain slice 1 newrev: %v", err)
+	}
+	waitingSliceName := SliceComputeDomainName(ds, 1, "newrev")
+	if err := CleanupDisaggregatedSetComputeDomains(ctx, c, ds, nil, []bool{true, false}, "newrev"); err != nil {
+		t.Fatalf("CleanupDisaggregatedSetComputeDomains waiting slice: %v", err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: waitingSliceName}, &ComputeDomain{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected unreferenced ComputeDomain on non-admitted slice to be deleted, got err=%v", err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: newSliceName}, &ComputeDomain{}); err != nil {
+		t.Fatalf("expected admitted slice ComputeDomain to remain, got err=%v", err)
 	}
 
 	// DisaggregatedSetUsesAutoComputeDomain detects both slice-scoped and role-scoped opt-in.
@@ -1135,6 +1150,103 @@ func TestReconcilerDeletesComputeDomainOfDeletedOwner(t *testing.T) {
 	}
 	if _, err := reconcileAndGet("after the last Pod exits"); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected ComputeDomain to be deleted once its owner is gone and no Pod references it, got err=%v", err)
+	}
+}
+
+// releaseAndDeleteIfUnreferenced can act on a ComputeDomain read before another writer changed it:
+// another controller can add its own finalizer, and the LeaderWorkerSet cleanup and Reconciler can
+// both release the same ComputeDomain.
+func TestReleaseAndDeleteIfUnreferencedStaleComputeDomain(t *testing.T) {
+	const driverFinalizer = "resource.nvidia.com/computeDomain"
+	protection := leaderworkersetv1.ComputeDomainProtectionFinalizer
+	tests := []struct {
+		name       string
+		finalizers []string
+		// change updates the stored ComputeDomain after the copy passed to releaseAndDeleteIfUnreferenced is read.
+		change       func(ctx context.Context, c client.Client, stored *ComputeDomain) error
+		wantConflict bool
+		// wantFinalizers is nil when the ComputeDomain must be gone.
+		wantFinalizers []string
+		wantDeleting   bool
+	}{
+		{
+			name:       "a finalizer added by another controller after the read is kept",
+			finalizers: []string{protection},
+			change: func(ctx context.Context, c client.Client, stored *ComputeDomain) error {
+				stored.Finalizers = append(stored.Finalizers, driverFinalizer)
+				return c.Update(ctx, stored)
+			},
+			wantConflict:   true,
+			wantFinalizers: []string{protection, driverFinalizer},
+		},
+		{
+			name:           "only the protection finalizer is removed from an up-to-date copy",
+			finalizers:     []string{protection, driverFinalizer},
+			wantFinalizers: []string{driverFinalizer},
+			wantDeleting:   true,
+		},
+		{
+			name:       "NotFound from the finalizer patch is not an error",
+			finalizers: []string{protection},
+			change: func(ctx context.Context, c client.Client, stored *ComputeDomain) error {
+				stored.Finalizers = nil
+				if err := c.Update(ctx, stored); err != nil {
+					return err
+				}
+				return c.Delete(ctx, stored)
+			},
+		},
+		{
+			name: "NotFound from the delete is not an error",
+			change: func(ctx context.Context, c client.Client, stored *ComputeDomain) error {
+				return c.Delete(ctx, stored)
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			_, cd, _ := terminatingTestFixtures()
+			cd.DeletionTimestamp = nil
+			cd.Finalizers = tc.finalizers
+			c := newFakeClient(t, cd)
+			key := client.ObjectKeyFromObject(cd)
+			read := &ComputeDomain{}
+			if err := c.Get(ctx, key, read); err != nil {
+				t.Fatalf("get ComputeDomain: %v", err)
+			}
+			if tc.change != nil {
+				if err := tc.change(ctx, c, read.DeepCopy()); err != nil {
+					t.Fatalf("change stored ComputeDomain: %v", err)
+				}
+			}
+
+			err := releaseAndDeleteIfUnreferenced(ctx, c, read)
+			if tc.wantConflict {
+				if !apierrors.IsConflict(err) {
+					t.Fatalf("expected a conflict for the stale ComputeDomain, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("releaseAndDeleteIfUnreferenced: %v", err)
+			}
+			got := &ComputeDomain{}
+			err = c.Get(ctx, key, got)
+			if tc.wantFinalizers == nil {
+				if !apierrors.IsNotFound(err) {
+					t.Fatalf("expected ComputeDomain to be gone, got err=%v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("expected ComputeDomain to remain: %v", err)
+			}
+			if diff := cmp.Diff(tc.wantFinalizers, got.Finalizers); diff != "" {
+				t.Fatalf("unexpected finalizers (-want +got):\n%s", diff)
+			}
+			if deleting := !got.DeletionTimestamp.IsZero(); deleting != tc.wantDeleting {
+				t.Fatalf("expected deleting=%v, got %v", tc.wantDeleting, deleting)
+			}
+		})
 	}
 }
 

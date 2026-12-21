@@ -13,6 +13,7 @@ description: Generated API reference documentation for disaggregatedset.x-k8s.io
 
 
 - [DisaggregatedSet](#disaggregatedset-x-k8s-io-v1-DisaggregatedSet)
+- [DisaggregatedSetRoleScaler](#disaggregatedset-x-k8s-io-v1-DisaggregatedSetRoleScaler)
   
 
 ## `DisaggregatedSet`     {#disaggregatedset-x-k8s-io-v1-DisaggregatedSet}
@@ -45,6 +46,46 @@ description: Generated API reference documentation for disaggregatedset.x-k8s.io
 </td>
 <td>
    <p>status defines the observed state of DisaggregatedSet</p>
+</td>
+</tr>
+</tbody>
+</table>
+
+## `DisaggregatedSetRoleScaler`     {#disaggregatedset-x-k8s-io-v1-DisaggregatedSetRoleScaler}
+    
+
+**Appears in:**
+
+
+
+<p>DisaggregatedSetRoleScaler exposes the /scale subresource for a single role
+of a DisaggregatedSet. Instances are auto-created by the DisaggregatedSet
+controller for every role with scaling.mode: External and are named
+&quot;<!-- raw HTML omitted -->-<!-- raw HTML omitted -->&quot;. External autoscalers (HPA, KEDA, or any
+/scale-aware controller) write spec.replicas; the DisaggregatedSet controller
+reads it and drives the role's LeaderWorkerSet.</p>
+
+
+<table class="table">
+<thead><tr><th width="30%">Field</th><th>Description</th></tr></thead>
+<tbody>
+    
+<tr><td><code>apiVersion</code><br/>string</td><td><code>disaggregatedset.x-k8s.io/v1</code></td></tr>
+<tr><td><code>kind</code><br/>string</td><td><code>DisaggregatedSetRoleScaler</code></td></tr>
+    
+  
+<tr><td><code>spec</code><br/>
+<a href="#disaggregatedset-x-k8s-io-v1-DisaggregatedSetRoleScalerSpec"><code>DisaggregatedSetRoleScalerSpec</code></a>
+</td>
+<td>
+   <p>spec defines the desired state of DisaggregatedSetRoleScaler</p>
+</td>
+</tr>
+<tr><td><code>status</code><br/>
+<a href="#disaggregatedset-x-k8s-io-v1-DisaggregatedSetRoleScalerStatus"><code>DisaggregatedSetRoleScalerStatus</code></a>
+</td>
+<td>
+   <p>status defines the observed state of DisaggregatedSetRoleScaler</p>
 </td>
 </tr>
 </tbody>
@@ -265,43 +306,6 @@ generation; compare RoleStatuses.DesiredReplicas with the scaler targets.</p>
 </tbody>
 </table>
 
-## `DisaggregatedSetRoleScaler`     {#disaggregatedset-x-k8s-io-v1-DisaggregatedSetRoleScaler}
-    
-
-**Appears in:**
-
-
-
-<p>DisaggregatedSetRoleScaler exposes the /scale subresource for a single role
-of a DisaggregatedSet. Instances are auto-created by the DisaggregatedSet
-controller for every role with scaling.mode: External and are named
-&quot;<!-- raw HTML omitted -->-<!-- raw HTML omitted -->&quot;. External autoscalers (HPA, KEDA, or any
-/scale-aware controller) write spec.replicas; the DisaggregatedSet controller
-reads it and drives the role's LeaderWorkerSet.</p>
-
-
-<table class="table">
-<thead><tr><th width="30%">Field</th><th>Description</th></tr></thead>
-<tbody>
-    
-  
-<tr><td><code>spec</code><br/>
-<a href="#disaggregatedset-x-k8s-io-v1-DisaggregatedSetRoleScalerSpec"><code>DisaggregatedSetRoleScalerSpec</code></a>
-</td>
-<td>
-   <p>spec defines the desired state of DisaggregatedSetRoleScaler</p>
-</td>
-</tr>
-<tr><td><code>status</code><br/>
-<a href="#disaggregatedset-x-k8s-io-v1-DisaggregatedSetRoleScalerStatus"><code>DisaggregatedSetRoleScalerStatus</code></a>
-</td>
-<td>
-   <p>status defines the observed state of DisaggregatedSetRoleScaler</p>
-</td>
-</tr>
-</tbody>
-</table>
-
 ## `DisaggregatedSetRoleScalerSpec`     {#disaggregatedset-x-k8s-io-v1-DisaggregatedSetRoleScalerSpec}
     
 
@@ -402,7 +406,7 @@ revisions so HPA observes the serving fleet during a rolling update.</p>
 - [DisaggregatedSetSpec](#disaggregatedset-x-k8s-io-v1-DisaggregatedSetSpec)
 
 
-<p>DisaggregatedSetRolloutStrategy configures a set-wide canary hold.</p>
+<p>DisaggregatedSetRolloutStrategy configures set-wide rollout pacing and canary holds.</p>
 
 
 <table class="table">
@@ -415,6 +419,16 @@ revisions so HPA observes the serving fleet during a rolling update.</p>
 </td>
 <td>
    <p>Canary configures the new revision's requested share during a rollout.</p>
+</td>
+</tr>
+<tr><td><code>maxConcurrentSlices</code><br/>
+<a href="https://pkg.go.dev/k8s.io/apimachinery/pkg/util/intstr#IntOrString"><code>k8s.io/apimachinery/pkg/util/intstr.IntOrString</code></a>
+</td>
+<td>
+   <p>MaxConcurrentSlices limits how many slices can roll out in parallel.
+Accepts an integer &gt;= 1 or a percentage (&quot;1%&quot;..&quot;100%&quot;) of spec.slices,
+rounded down with a minimum of 1. Omitted means unlimited, rolling all
+slices in parallel.</p>
 </td>
 </tr>
 </tbody>

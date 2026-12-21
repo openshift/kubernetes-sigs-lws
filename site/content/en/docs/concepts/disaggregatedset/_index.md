@@ -50,7 +50,7 @@ strategy for the set is owned by the DisaggregatedSet controller (see below).
 
 1. **LWS-native** — DisaggregatedSet is built on top of LWS, not alongside it. This means LWS features (failure handling, subgroup topology, exclusive placement) are available per role. Note: rollout strategy is owned by the DisaggregatedSet controller, which replaces the per-LWS rollout to coordinate updates across roles.
 
-2. **Coordinated rollouts** — Rollouts across roles are coordinated by DisaggregatedSet to preserve capacity ratios (e.g., prefill-to-decode ratio) throughout the update process. Each role's `rolloutStrategy.rollingUpdateConfiguration` sets its `maxSurge` and `maxUnavailable`, defaulting to `maxSurge: 0, maxUnavailable: 1` like a LeaderWorkerSet, so a rollout needs no capacity beyond the role's replicas. Set `maxSurge: 1, maxUnavailable: 0` on a role to bring the new revision up before the old one drains. Partition-based rollout is not supported.
+2. **Coordinated rollouts** — Rollouts across roles are coordinated by DisaggregatedSet to preserve capacity ratios (e.g., prefill-to-decode ratio) throughout the update process. Each role's `rolloutStrategy.rollingUpdateConfiguration` sets its `maxSurge` and `maxUnavailable`, defaulting to `maxSurge: 0, maxUnavailable: 1` like a LeaderWorkerSet, so a rollout needs no capacity beyond the role's replicas. Set `maxSurge: 1, maxUnavailable: 0` on a role to bring the new revision up before the old one drains. A set-wide `canary.percent` can deliberately hold a rollout; see [One percentage for all roles](rollout-strategy/#one-percentage-for-all-roles). Native LWS partitions remain unsupported.
 
 3. **Declarative** — The entire multi-role inference topology is expressed in a single YAML manifest, making it easy to version-control and apply via GitOps.
 
@@ -82,7 +82,10 @@ preserves complete-revision serving capacity. A merely unhealthy peer does not
 waive that protection. Keeping a singleton role continuously available requires
 `maxUnavailable: 0` and a positive `maxSurge`, and can require spare capacity.
 Bootstrap recovery can also require an extra group; scheduler rejection never
-automatically lowers a positive availability floor to zero.
+automatically lowers a positive availability floor to zero, except for a role whose
+target is 0 while its groups move to another role. A replacement held by a scheduling
+gate, or never scheduled, is not a rejection: the rollout waits and records a
+`ReplacementPending` Warning event.
 
 ## Scaling during a rollout
 
