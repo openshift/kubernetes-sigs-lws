@@ -1,5 +1,5 @@
 ARG BUILDER_IMAGE=registry.ci.openshift.org/ocp/builder:rhel-9-golang-1.27-openshift-5.2
-ARG BASE_IMAGE=registry.ci.openshift.org/ocp/5.1:base-rhel9
+ARG BASE_IMAGE=registry.ci.openshift.org/ocp/5.2:base-rhel9
 
 # Build the manager binary
 FROM ${BUILDER_IMAGE} AS builder
@@ -11,9 +11,10 @@ WORKDIR /workspace
 COPY . .
 
 ENV GOEXPERIMENT=strictfipsruntime
-ENV GOFLAGS="-tags=strictfipsruntime -mod=vendor -a"
+ENV GOFIPS140=v1.26.0
+ENV GOFLAGS="-tags=strictfipsruntime,no_openssl -mod=vendor -a"
 
-RUN make -f Makefile-ocp.mk build-ocp GO_BUILD_ENV='CGO_ENABLED=1 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH}'
+RUN make -f Makefile-ocp.mk build-ocp GO_BUILD_ENV='CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH}'
 
 FROM --platform=$TARGETPLATFORM ${BASE_IMAGE}
 WORKDIR /
