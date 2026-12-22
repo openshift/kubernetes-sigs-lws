@@ -41,10 +41,7 @@
     "enabled": true,
     "packageRules": [
       {
-        "matchFileNames": [
-          "Dockerfile.ci",
-          "Dockerfile.ocp"
-        ],
+        "matchFileNames": ["Dockerfile*", "*.Dockerfile"],
         "automerge": true,
         "addLabels": ["jira/valid-reference", "lgtm", "approved"]
       }
