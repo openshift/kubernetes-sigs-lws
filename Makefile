@@ -292,10 +292,14 @@ $(CONTROLLER_GEN): $(LOCALBIN)
 	test -s $(LOCALBIN)/controller-gen && $(LOCALBIN)/controller-gen --version | grep -q $(CONTROLLER_TOOLS_VERSION) || \
 	GOBIN=$(LOCALBIN) $(GO_CMD) install sigs.k8s.io/controller-tools/cmd/controller-gen@$(CONTROLLER_TOOLS_VERSION)
 
+# Install setup-envtest from the controller-runtime v0.22.5 commit (pseudo-version):
+# it is the last revision buildable with Go 1.24, which is the Go version of the
+# OpenShift CI builder image (where GOTOOLCHAIN is forced to local and cannot be
+# overridden). Later releases require Go >= 1.25/1.26.
 .PHONY: envtest
 envtest: $(ENVTEST) ## Download envtest-setup locally if necessary.
 $(ENVTEST): $(LOCALBIN)
-	test -s $(LOCALBIN)/setup-envtest || GOBIN=$(LOCALBIN) $(GO_CMD) install sigs.k8s.io/controller-runtime/tools/setup-envtest@latest
+	test -s $(LOCALBIN)/setup-envtest || GOBIN=$(LOCALBIN) $(GO_CMD) install sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.0.0-20260119125712-e8e550fd8915
 
 GINKGO = $(shell pwd)/bin/ginkgo
 .PHONY: ginkgo
